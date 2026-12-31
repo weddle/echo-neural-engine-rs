@@ -6,19 +6,7 @@ Development release for streaming wake-word inference on Echo devices. The engin
 
 ## From audio to a decision
 
-```mermaid
-flowchart TD
-    PCM["16 kHz mono speech"] --> F["Extract acoustic features"]
-    F --> N["Streaming inference"]
-    P["Validated ENE1 plan"] --> N
-    N --> S["Wake and optional Stop scores"]
-    S --> D["Apply thresholds and timing"]
-    R["Optional speaker playback"] -.-> V["Score the playback reference"]
-    V -.-> D
-    D --> H["Report accepted or suppressed events to the host"]
-    A["Optional ambient audio"] -.-> E["Separate acoustic event model"]
-    E -.-> H
-```
+![Speech and an ENE1 plan produce scores. Timing, thresholds and playback checks determine which events reach the host. Optional acoustic events use a separate detector.](docs/architecture.png)
 
 A model score is not a command. With paired playback enabled, the listener can suppress a word heard in the speaker's own output. The host decides whether to start a conversation or interrupt a reply.
 

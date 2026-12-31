@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="589" viewBox="0 0 400 589">
+<defs><marker id="tip" markerWidth="5" markerHeight="6" refX="4" refY="3" orient="auto"><path d="M0 0 L5 3 L0 6 Z" fill="#48667d"/></marker></defs>
+<rect width="400" height="589" fill="#ffffff"/>
+<rect x="10" y="12" width="182" height="63" rx="10" fill="#f1f4f8" stroke="#a7b8c7" stroke-width="1.4"/>
+<text x="101" y="36" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">16 kHz speech</text>
+<text x="101" y="57" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Extract features</text>
+<rect x="208" y="12" width="182" height="63" rx="10" fill="#f1f4f8" stroke="#a7b8c7" stroke-width="1.4"/>
+<text x="299" y="36" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">ENE1 model</text>
+<text x="299" y="57" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Validate plan</text>
+<path d="M101 75 V104" stroke="#48667d" stroke-width="2" fill="none" stroke-linejoin="round"  marker-end="url(#tip)"/>
+<path d="M299 75 V104" stroke="#48667d" stroke-width="2" fill="none" stroke-linejoin="round"  marker-end="url(#tip)"/>
+<rect x="11" y="107" width="378" height="63" rx="10" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.4"/>
+<text x="200" y="131" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">Streaming inference</text>
+<text x="200" y="152" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Single stage or encoder and detection head</text>
+<path d="M101 170 V201" stroke="#48667d" stroke-width="2" fill="none" stroke-linejoin="round"  marker-end="url(#tip)"/>
+<rect x="11" y="204" width="180" height="82" rx="10" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.4"/>
+<text x="101" y="228" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">Detection scores</text>
+<text x="101" y="249" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Wake and Stop</text>
+<text x="101" y="268" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">when supported</text>
+<rect x="209" y="204" width="180" height="82" rx="10" fill="#fff2d9" stroke="#dfa642" stroke-width="1.4"/>
+<text x="299" y="228" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">Playback check</text>
+<text x="299" y="249" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Score speaker audio</text>
+<text x="299" y="268" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">when enabled</text>
+<path d="M101 286 V319" stroke="#48667d" stroke-width="2" fill="none" stroke-linejoin="round"  marker-end="url(#tip)"/>
+<path d="M299 286 V319" stroke="#48667d" stroke-width="2" fill="none" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#tip)"/>
+<rect x="11" y="322" width="378" height="63" rx="10" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.4"/>
+<text x="200" y="346" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">Decision policy</text>
+<text x="200" y="367" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Thresholds, timing and self-speech checks</text>
+<path d="M200 385 V417" stroke="#48667d" stroke-width="2" fill="none" stroke-linejoin="round"  marker-end="url(#tip)"/>
+<rect x="11" y="420" width="378" height="63" rx="10" fill="#dff5ee" stroke="#54ac96" stroke-width="1.4"/>
+<text x="200" y="444" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">Events to the host</text>
+<text x="200" y="465" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Accepted or suppressed wake and Stop events</text>
+<path d="M200 513 V486" stroke="#48667d" stroke-width="2" fill="none" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#tip)"/>
+<rect x="11" y="513" width="378" height="63" rx="10" fill="#fff2d9" stroke="#dfa642" stroke-width="1.4"/>
+<text x="200" y="537" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">Optional acoustic events</text>
+<text x="200" y="558" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Separate detector on ambient audio</text>
+</svg>
