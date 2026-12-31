@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Zero-dependency ENE1 binary plan format parser, builder, CRC32 validator, and NR=4/K_STEP=16 weight packer."
+description = "Echo source model import, graph lowering and load-time NEON weight packing."
 
 [dependencies]
+prost = "0.14"
+serde_json = "1"
+sha2 = "0.10"

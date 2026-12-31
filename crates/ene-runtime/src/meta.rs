@@ -1,4 +1,4 @@
-//! Minimal zero-dependency RFC 8259 JSON parser for reading `.ene` `MetadataJson` sections.
+//! Minimal zero-dependency RFC 8259 JSON parser for reading runtime metadata.
 
 use std::collections::BTreeMap;
 

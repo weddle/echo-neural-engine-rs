@@ -551,141 +551,15 @@ fn diagnostic_ring_is_bounded_time_limited_and_rejects_stale_sessions() {
 
 #[test]
 fn irregular_pcm_splits_produce_identical_decisions_and_timelines() {
-    use ene_format::{
-        ActKind, DType, EneBuilder, IoEntry, OpCode, OpDesc, TensorDesc, TENSOR_FLAG_INPUT,
-        TENSOR_FLAG_OUTPUT,
-    };
+    use crate::synth::{build_synthetic_single_plan, SyntheticSingleSpec};
+    use crate::{EneSession, SpotterEngine};
     use ene_kernels::ScalarRefBackend;
-    use crate::{EneSession, SpotterEngine, STANDALONE_FRAMES_PER_STEP};
 
-    // Build a minimal valid 6-hop single-model ENE1 with embedded spotter_bundle.
-    let meta = format!(
-        r#"{{
-          "model_id": "synthetic_6hop",
-          "inputs": [{{"name": "input_feats", "shape": [1, 6, 64]}}],
-          "outputs": [
-            {{"name": "output_ww_score", "shape": [1, 3]}},
-            {{"name": "output_se", "shape": [1, 2]}}
-          ],
-          "spotter_bundle": {{
-            "schema_version": 1,
-            "role": "pryon",
-            "bundle_sha256": "{TEST_DIGEST}",
-            "keyword_config": "kw.cfg.json",
-            "sample_rate": 16000,
-            "hop_ms": 10,
-            "blockers": [],
-            "spotters": {{
-              "COMPUTER": {{
-                "name": "COMPUTER",
-                "classifier": {{"type": "exponential-decay", "decay-rate": 0.5}},
-                "spotter": {{
-                  "lock-period": 100,
-                  "classification-thresholds": {{"accept-threshold": 0.8}},
-                  "word-component-array": [{{
-                    "scorer-output-component": {{"name": "output_ww_score"}},
-                    "scorer-index": 1,
-                    "keyword-start-end-component": {{"name": "output_se"}},
-                    "keyword-start-scorer-index": 0,
-                    "keyword-end-scorer-index": 1
-                  }}]
-                }}
-              }},
-              "STOP": {{
-                "name": "STOP",
-                "classifier": {{"type": "exponential-decay", "decay-rate": 0.5}},
-                "spotter": {{
-                  "lock-period": 100,
-                  "classification-thresholds": {{"accept-threshold": 0.5}},
-                  "word-component-array": [{{
-                    "scorer-output-component": {{"name": "output_ww_score"}},
-                    "scorer-index": 2,
-                    "keyword-start-end-component": {{"name": "output_se"}},
-                    "keyword-start-scorer-index": 0,
-                    "keyword-end-scorer-index": 1
-                  }}]
-                }}
-              }}
-            }},
-            "state_machine": {{
-              "initial": "sleep",
-              "sleep": {{"rules": [{{"name": "COMPUTER", "next": "awake"}}]}},
-              "awake": {{
-                "rules": [
-                  {{"name": "COMPUTER", "next": "awake"}},
-                  {{"name": "STOP", "next": "sleep"}}
-                ],
-                "timeout": {{"duration": 175, "next": "sleep"}}
-              }}
-            }}
-          }}
-        }}"#
-    );
-
-    let mut b = EneBuilder::new();
-    b.peak_arena_bytes = 4096;
-    b.max_batch_m = STANDALONE_FRAMES_PER_STEP as u16;
-    b.metadata_json = Some(meta);
-    // Input tensor 0: [1, 384] f32 (1536 bytes at 0)
-    b.tensors.push(TensorDesc {
-        arena_offset: 0,
-        byte_len: 384 * 4,
-        dims: [1, 384, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_INPUT,
-        reserved: 0,
-        id: 0,
-        name_hash: 1,
-        reserved2: 0,
+    let raw = build_synthetic_single_plan(&SyntheticSingleSpec {
+        wake_notify: None,
+        class_logits: [0.0; 3],
+        ..SyntheticSingleSpec::default()
     });
-    // Output tensor 1: output_ww_score [1, 3] f32 (12 bytes at 2048)
-    b.tensors.push(TensorDesc {
-        arena_offset: 2048,
-        byte_len: 12,
-        dims: [1, 3, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_OUTPUT,
-        reserved: 0,
-        id: 1,
-        name_hash: 2,
-        reserved2: 0,
-    });
-    // Output tensor 2: output_se [1, 2] f32 (8 bytes at 2112)
-    b.tensors.push(TensorDesc {
-        arena_offset: 2112,
-        byte_len: 8,
-        dims: [1, 2, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_OUTPUT,
-        reserved: 0,
-        id: 2,
-        name_hash: 3,
-        reserved2: 0,
-    });
-    for (tid, dir, cols) in [(0, 0, 384), (1, 1, 3), (2, 1, 2)] {
-        b.io_table.extend_from_slice(
-            &IoEntry {
-                tensor_id: tid,
-                direction: dir,
-                rank: 2,
-                reserved: 0,
-                dims: [1, cols, 0, 0],
-            }
-            .to_le_bytes(),
-        );
-    }
-    b.ops.push(OpDesc {
-        opcode: OpCode::ElementwiseAct as u8,
-        quant_dtype: DType::F32 as u8,
-        src0: 1,
-        dst: 1,
-        m: 1,
-        k: 3,
-        n: 3,
-        param0: ActKind::Softmax as u32,
-        ..OpDesc::default()
-    });
-    let raw = b.build().unwrap();
 
     // Synthesize 1.0 s of 16 kHz PCM (16,000 samples).
     let pcm: Vec<i16> = (0..16_000)

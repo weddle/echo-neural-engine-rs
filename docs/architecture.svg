@@ -5,8 +5,8 @@
 <text x="101" y="36" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">16 kHz speech</text>
 <text x="101" y="57" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Extract features</text>
 <rect x="208" y="12" width="182" height="63" rx="10" fill="#f1f4f8" stroke="#a7b8c7" stroke-width="1.4"/>
-<text x="299" y="36" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">ENE1 model</text>
-<text x="299" y="57" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Validate plan</text>
+<text x="299" y="36" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">Echo ONNX</text>
+<text x="299" y="57" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Load and pack</text>
 <path d="M101 75 V104" stroke="#48667d" stroke-width="2" fill="none" stroke-linejoin="round"  marker-end="url(#tip)"/>
 <path d="M299 75 V104" stroke="#48667d" stroke-width="2" fill="none" stroke-linejoin="round"  marker-end="url(#tip)"/>
 <rect x="11" y="107" width="378" height="63" rx="10" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.4"/>

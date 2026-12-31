@@ -118,11 +118,11 @@ _Static_assert(sizeof(EchoEneResult) == 64, "EchoEneResult must remain 64 bytes"
 typedef struct {
     uint32_t    struct_size;
     uint32_t    reserved0;
-    const char *primary_model_path;   /* Single-stage .ene OR two-stage encoder .ene (required) */
-    const char *head_model_path;      /* Optional two-stage head .ene (NULL for single-stage) */
-    const char *playback_model_path;  /* Optional independent playback-ref single/encoder .ene */
-    const char *playback_head_path;   /* Optional independent playback-ref head .ene */
-    const char *aed_model_path;       /* Optional 12-class AED .ene (remains OFF until enabled) */
+    const char *primary_model_path;   /* Required single-stage or two-stage encoder ONNX */
+    const char *head_model_path;      /* Two-stage head ONNX (NULL for single-stage) */
+    const char *playback_model_path;  /* Optional playback-ref single/encoder ONNX */
+    const char *playback_head_path;   /* Optional playback-ref head ONNX */
+    const char *aed_model_path;       /* Optional 12-class AED .mlp (remains OFF until enabled) */
     const char *wake_word;            /* Wake label (e.g. "computer", "alexa", "hey_disney") */
     uint8_t     require_stop;         /* Non-zero: fail closed unless Stop is configured */
     uint8_t     aed_enabled;          /* Default 0 (OFF) */
@@ -152,23 +152,25 @@ uint32_t ene_abi_version(void);
  * ("armv7-neon-a53", "aarch64-neon", or "scalar-ref"). */
 const char *ene_backend_name(void);
 
-/* Validates an ENE1 file on disk for format compatibility and optional native Stop capability.
+/* Imports an ONNX or AED .mlp model and checks optional native Stop capability.
  * Returns 0 on success, non-zero on failure. If diag_buf is non-NULL and diag_buf_len > 0,
  * writes a NUL-terminated UTF-8 diagnostic summary. */
 int32_t ene_validate_plan_file(const char *path, bool require_stop, char *diag_buf, size_t diag_buf_len);
 
 /* --- v1.0 Native Host Compatibility Entry Points --- */
 
-/* UTF-8 plan directory; false = two-stage Odyssey, true = single-stage 6-hop.
+/* UTF-8 model directory with original pryon.manifest and configuration files.
+ * false = two-stage Odyssey, true = single-stage 6-hop.
  * Prefer ene_open_plan() for new data-driven hosts. Returns NULL on failure. */
 EchoEne *ene_open(const char *directory, bool crown);
 
 /* Open with explicit wake word label (e.g. "computer", "alexa", "hey_disney").
- * When require_stop is true, fails closed unless the plan embeds a validated
- * spotter_bundle declaring a native Stop spotter. */
+ * When require_stop is true, fails closed unless the loaded profile declares
+ * a validated native Stop spotter. */
 EchoEne *ene_open_word(const char *directory, bool crown, const char *word, bool require_stop);
 
-/* Data-driven v1.1 opener accepting explicit .ene file paths and policy config. */
+/* Data-driven v1.1 opener accepting explicit ONNX and AED .mlp paths and policy config.
+ * Keep the original manifest and its referenced configuration files alongside the models. */
 EchoEne *ene_open_plan(const EchoEnePlanSpec *spec);
 
 /* Update runtime client and service context flags (alarm, media, standalone Stop). */
@@ -177,7 +179,7 @@ void ene_set_context(EchoEne *handle, uint32_t context_flags);
 /* Reset frontend, recurrent state, classifiers, lockouts, and wake/Stop reducer. */
 void ene_reset(EchoEne *handle);
 
-/* Returns true iff the loaded plan embeds a validated spotter_bundle with native Stop. */
+/* Returns true iff the loaded profile supports native Stop. */
 bool ene_stop_configured(const EchoEne *handle);
 
 /* Exactly 320 mono signed samples at 16 kHz. Writes dual wake + Stop evidence to *out.

@@ -4,13 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Zero-dependency ENE1 runtime session, Odyssey MSWW pipeline, and AED pipeline."
+description = "Echo streaming inference, Odyssey MSWW pipeline, and AED pipeline."
 
 [features]
 default = []
 armv7-neon = ["ene-kernels/armv7-neon"]
 
 [dependencies]
+serde_json = "1"
 ene-format = { path = "../ene-format" }
 ene-kernels = { path = "../ene-kernels" }
 ene-frontend = { path = "../ene-frontend" }

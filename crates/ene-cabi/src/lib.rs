@@ -15,7 +15,7 @@ use std::os::raw::c_char;
 use std::path::Path;
 use std::ptr;
 
-use ene_format::{diagnose_plan_bytes, EneFile};
+use ene_format::{model_paths, read_model};
 use ene_runtime::{
     AedFrameSummary, BundleProfile, EneSession, KeywordAlignment, PairedRenderFilter,
     PlaybackPolicyConfig, PlaybackReferenceStatus, ServiceContext, SpotterClientState,
@@ -58,7 +58,7 @@ pub const ECHO_ENE_CTX_STANDALONE_STOP: u32 = 1 << 3;
 pub const ECHO_ENE_SUPPRESS_STRICT_SHOW: u8 = 0;
 pub const ECHO_ENE_SUPPRESS_FORK_SAFETY: u8 = 1;
 
-const MAX_PLAN_FILE_BYTES: u64 = 16 << 20;
+const MAX_MODEL_FILE_BYTES: u64 = 16 << 20;
 
 /// Fixed-layout, caller-owned dual wake + Stop decision block (exact 64 bytes, align 8).
 #[repr(C)]
@@ -169,14 +169,21 @@ fn read_bounded_file(path: &Path) -> Result<Vec<u8>, String> {
     if !meta.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    if meta.len() > MAX_PLAN_FILE_BYTES {
+    if meta.len() > MAX_MODEL_FILE_BYTES {
         return Err(format!(
-            "{} exceeds maximum plan size ({} > {MAX_PLAN_FILE_BYTES} bytes)",
+            "{} exceeds maximum model size ({} > {MAX_MODEL_FILE_BYTES} bytes)",
             path.display(),
             meta.len()
         ));
     }
-    fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
+    let bytes = read_model(path)?;
+    if bytes.len() as u64 > MAX_MODEL_FILE_BYTES {
+        return Err(format!(
+            "{} with profile exceeds {MAX_MODEL_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    Ok(bytes)
 }
 
 unsafe fn opt_cstr<'a>(p: *const c_char) -> Result<Option<&'a str>, ()> {
@@ -275,16 +282,15 @@ fn load_engine_from_dir(
     require_stop: bool,
 ) -> Result<SpotterEngine<Backend>, String> {
     let backend = make_backend();
-    if !single_stage_layout {
-        let enc_bytes = read_bounded_file(&dir.join("odyssey_encoder.ene"))?;
-        let head_bytes = read_bounded_file(&dir.join("odyssey_msww.ene"))?;
-        SpotterEngine::from_odyssey_bytes(&enc_bytes, &head_bytes, backend, word, require_stop)
-            .map_err(|e| e.to_string())
+    let (encoder, model) = model_paths(dir, !single_stage_layout)?;
+    let bytes = read_bounded_file(&model)?;
+    if let Some(path) = encoder {
+        let enc_bytes = read_bounded_file(&path)?;
+        SpotterEngine::from_odyssey_bytes(&enc_bytes, &bytes, backend, word, require_stop)
     } else {
-        let model_bytes = read_bounded_file(&dir.join("crown_computer.ene"))?;
-        SpotterEngine::from_single_bytes(&model_bytes, backend, word, require_stop)
-            .map_err(|e| e.to_string())
+        SpotterEngine::from_single_bytes(&bytes, backend, word, require_stop)
     }
+    .map_err(|e| e.to_string())
 }
 
 impl EchoEne {
@@ -357,7 +363,7 @@ pub extern "C" fn ene_backend_name() -> *const c_char {
     ene_kernels::active_backend_name_cstr().as_ptr()
 }
 
-/// Validates an ENE1 file on disk for format compatibility and optional native Stop capability.
+/// Imports an ONNX or AED MLP model and checks optional native Stop capability.
 /// Returns `0` on success, non-zero on failure, writing a UTF-8 diagnostic to `diag_buf`.
 #[no_mangle]
 pub unsafe extern "C" fn ene_validate_plan_file(
@@ -377,25 +383,26 @@ pub unsafe extern "C" fn ene_validate_plan_file(
             return -2;
         }
     };
-    let compat = match diagnose_plan_bytes(&bytes) {
-        Ok(c) => c,
-        Err(diag) => {
-            write_c_diag(diag_buf, diag_buf_len, &diag.to_string());
+    let sess = match EneSession::new(bytes, make_backend()) {
+        Ok(sess) => sess,
+        Err(e) => {
+            write_c_diag(diag_buf, diag_buf_len, &e.to_string());
             return -3;
         }
     };
-    if require_stop {
-        let Ok(sess) = EneSession::from_bytes(&bytes, make_backend()) else {
-            write_c_diag(diag_buf, diag_buf_len, "failed to stage EneSession for plan");
-            return -4;
-        };
+    if require_stop
+        || sess
+            .metadata()
+            .and_then(|m| m.get("spotter_bundle"))
+            .is_some()
+    {
         match BundleProfile::from_session(&sess) {
             Ok(prof) => {
-                if prof.stop_id().is_none() {
+                if require_stop && prof.stop_id().is_none() {
                     write_c_diag(
                         diag_buf,
                         diag_buf_len,
-                        "plan embeds spotter_bundle but declares no native Stop spotter",
+                        "loaded profile declares no native Stop spotter",
                     );
                     return -5;
                 }
@@ -404,21 +411,18 @@ pub unsafe extern "C" fn ene_validate_plan_file(
                 write_c_diag(
                     diag_buf,
                     diag_buf_len,
-                    &format!("plan lacks validated native Stop capability (repack with embed_spotter_configs=True): {e}"),
+                    &format!("missing or invalid spotter profile; check pryon.manifest and its referenced configuration files: {e}"),
                 );
                 return -5;
             }
         }
     }
     let summary = format!(
-        "ok: ENE1 v{}.{} NR={} K_STEP={} ops={} inputs={} outputs={}",
-        compat.version_major,
-        compat.version_minor,
-        compat.panel_nr,
-        compat.panel_k_step,
-        compat.op_count,
-        compat.input_count,
-        compat.output_count
+        "ok: inputs={} outputs={} arena_bytes={} state_bytes={}",
+        sess.input_count(),
+        sess.output_count(),
+        sess.arena_bytes(),
+        sess.state_bank_bytes()
     );
     write_c_diag(diag_buf, diag_buf_len, &summary);
     0
@@ -482,12 +486,6 @@ pub unsafe extern "C" fn ene_open_plan(spec: *const EchoEnePlanSpec) -> *mut Ech
     let Ok(primary_bytes) = read_bounded_file(Path::new(primary_path)) else {
         return ptr::null_mut();
     };
-    if EneFile::parse(&primary_bytes)
-        .and_then(|f| f.validate_compatibility().map_err(|_| ene_format::EneError::InvalidMagic([0; 4])))
-        .is_err()
-    {
-        return ptr::null_mut();
-    }
 
     let mode = if spec.suppression_mode == ECHO_ENE_SUPPRESS_STRICT_SHOW {
         SuppressionMode::StrictShow
@@ -549,6 +547,7 @@ pub unsafe extern "C" fn ene_open_plan(spec: *const EchoEnePlanSpec) -> *mut Ech
         }
     };
 
+    drop(primary_bytes);
     if let Some(p_path) = pb_path {
         let Ok(p_bytes) = read_bounded_file(Path::new(p_path)) else {
             return ptr::null_mut();
@@ -558,7 +557,12 @@ pub unsafe extern "C" fn ene_open_plan(spec: *const EchoEnePlanSpec) -> *mut Ech
                 let Ok(ph_bytes) = read_bounded_file(Path::new(ph_path)) else {
                     return ptr::null_mut();
                 };
-                session.attach_playback_odyssey_bytes(&p_bytes, &ph_bytes, backend.clone(), wake_word)
+                session.attach_playback_odyssey_bytes(
+                    &p_bytes,
+                    &ph_bytes,
+                    backend.clone(),
+                    wake_word,
+                )
             }
             None => session.attach_playback_single_bytes(&p_bytes, backend.clone(), wake_word),
         };
@@ -571,7 +575,10 @@ pub unsafe extern "C" fn ene_open_plan(spec: *const EchoEnePlanSpec) -> *mut Ech
         let Ok(a_bytes) = read_bounded_file(Path::new(a_path)) else {
             return ptr::null_mut();
         };
-        if session.attach_aed_bytes(&a_bytes, backend, aed_batch).is_err() {
+        if session
+            .attach_aed_bytes(&a_bytes, backend, aed_batch)
+            .is_err()
+        {
             return ptr::null_mut();
         }
     }
@@ -606,9 +613,7 @@ pub unsafe extern "C" fn ene_reset(handle: *mut EchoEne) {
 
 #[no_mangle]
 pub unsafe extern "C" fn ene_stop_configured(handle: *const EchoEne) -> bool {
-    handle
-        .as_ref()
-        .is_some_and(|s| s.session.stop_configured())
+    handle.as_ref().is_some_and(|s| s.session.stop_configured())
 }
 
 #[no_mangle]
@@ -1080,7 +1085,10 @@ mod tests {
             ene_clear_threshold_overrides(ptr::null_mut());
             let mut out = EchoEneResult::default();
             assert_eq!(ene_feed_dual(ptr::null_mut(), ptr::null(), &mut out), -1);
-            assert_eq!(ene_feed(ptr::null_mut(), ptr::null(), ptr::null_mut()), -2.0);
+            assert_eq!(
+                ene_feed(ptr::null_mut(), ptr::null(), ptr::null_mut()),
+                -2.0
+            );
             assert_eq!(
                 ene_show_filter(
                     ptr::null_mut(),
@@ -1094,7 +1102,10 @@ mod tests {
                 ),
                 -2
             );
-            assert_eq!(ene_feed_playback_ref(ptr::null_mut(), ptr::null(), 320, 0), -1);
+            assert_eq!(
+                ene_feed_playback_ref(ptr::null_mut(), ptr::null(), 320, 0),
+                -1
+            );
             let mut aed_out = EchoEneAedResult::default();
             assert_eq!(
                 ene_feed_ambient(ptr::null_mut(), ptr::null(), 320, &mut aed_out),
@@ -1113,6 +1124,46 @@ mod tests {
     }
 
     #[test]
+    fn directory_loader_and_validation_reject_invalid_or_oversize_models() {
+        let dir = std::env::temp_dir().join(format!("ene_cabi_models_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("int16_streaming.onnx");
+        let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let bytes = build_synthetic_single_plan(&SyntheticSingleSpec::default());
+        fs::write(&path, &bytes).unwrap();
+        let mut diag = [0 as c_char; 256];
+        unsafe {
+            let handle = ene_open(c_dir.as_ptr(), true);
+            assert!(!handle.is_null());
+            ene_close(handle);
+            assert!(ene_open(c_dir.as_ptr(), false).is_null());
+
+            for invalid in [&bytes[..0], &bytes[..bytes.len() - 1]] {
+                fs::write(&path, invalid).unwrap();
+                assert!(ene_open(c_dir.as_ptr(), true).is_null());
+                assert_ne!(
+                    ene_validate_plan_file(c_path.as_ptr(), false, diag.as_mut_ptr(), diag.len()),
+                    0
+                );
+                assert_ne!(diag[0], 0);
+            }
+
+            fs::File::create(&path)
+                .unwrap()
+                .set_len(MAX_MODEL_FILE_BYTES + 1)
+                .unwrap();
+            assert_ne!(
+                ene_validate_plan_file(c_path.as_ptr(), false, diag.as_mut_ptr(), diag.len()),
+                0
+            );
+            let msg = CStr::from_ptr(diag.as_ptr()).to_str().unwrap();
+            assert!(msg.contains("maximum model size"), "{msg}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn cabi_end_to_end_open_plan_dual_stop_paired_render_mute_and_aed() {
         let dir = std::env::temp_dir().join(format!("ene_cabi_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1120,18 +1171,18 @@ mod tests {
 
         let mut mic_spec = SyntheticSingleSpec::default();
         mic_spec.class_logits = [-5.0, -5.0, 5.0]; // strong Stop
-        let mic_path = dir.join("mic.ene");
+        let mic_path = dir.join("mic.onnx");
         fs::write(&mic_path, build_synthetic_single_plan(&mic_spec)).unwrap();
 
         let mut pb_spec = SyntheticSingleSpec::default();
         pb_spec.role = StreamRole::Playback;
         pb_spec.class_logits = [-5.0, -5.0, 5.0];
-        let pb_path = dir.join("pb.ene");
+        let pb_path = dir.join("pb.onnx");
         fs::write(&pb_path, build_synthetic_single_plan(&pb_spec)).unwrap();
 
         let mut aed_logits = [-6.0_f32; AED_NUM_CLASSES];
         aed_logits[2] = 6.0; // glassBreak
-        let aed_path = dir.join("aed.ene");
+        let aed_path = dir.join("aed.onnx");
         fs::write(&aed_path, build_synthetic_aed_plan(&aed_logits)).unwrap();
 
         let tflite_path = dir.join("bad.tflite");
@@ -1144,7 +1195,7 @@ mod tests {
         let c_word = CString::new("COMPUTER").unwrap();
 
         unsafe {
-            // 1. Validate plan files (valid ENE1 passes; TFLite fails with clear diagnostic).
+            // 1. Validate ONNX and diagnose an unsupported TFLite model.
             let mut diag = [0 as c_char; 256];
             assert_eq!(
                 ene_validate_plan_file(c_mic.as_ptr(), true, diag.as_mut_ptr(), diag.len()),
@@ -1188,7 +1239,8 @@ mod tests {
 
             // Enable StandaloneStop (reply active).
             ene_set_context(handle, ECHO_ENE_CTX_STANDALONE_STOP);
-            let pcm: [i16; 320] = core::array::from_fn(|i| (((i as f32) * 0.08).sin() * 3500.0) as i16);
+            let pcm: [i16; 320] =
+                core::array::from_fn(|i| (((i as f32) * 0.08).sin() * 3500.0) as i16);
             let mut saw_veto = false;
             for blk in 0..8u64 {
                 let mut res = EchoEneResult::default();
@@ -1233,7 +1285,10 @@ mod tests {
                     break;
                 }
             }
-            assert!(saw_aed, "expected glassBreak AED detection once explicitly enabled");
+            assert!(
+                saw_aed,
+                "expected glassBreak AED detection once explicitly enabled"
+            );
 
             // 4. Mute halts inference cleanly.
             ene_set_muted(handle, true);
@@ -1257,7 +1312,7 @@ mod tests {
 
         let mut spec_s = SyntheticSingleSpec::default();
         spec_s.class_logits = [-5.0, 5.0, -5.0]; // strong wake (alignment outputs [0.25, 0.75])
-        let plan_path = dir.join("wake.ene");
+        let plan_path = dir.join("wake.onnx");
         fs::write(&plan_path, build_synthetic_single_plan(&spec_s)).unwrap();
 
         let c_plan = CString::new(plan_path.to_str().unwrap()).unwrap();
@@ -1268,8 +1323,7 @@ mod tests {
             require_stop: 1,
             ..EchoEnePlanSpec::default()
         };
-        let pcm: [i16; 320] =
-            core::array::from_fn(|i| (((i as f32) * 0.08).sin() * 3500.0) as i16);
+        let pcm: [i16; 320] = core::array::from_fn(|i| (((i as f32) * 0.08).sin() * 3500.0) as i16);
 
         unsafe {
             let handle = ene_open_plan(&spec);
@@ -1288,7 +1342,11 @@ mod tests {
             for _ in 0..50 {
                 assert_eq!(ene_feed_dual(handle, pcm.as_ptr(), &mut res), 0);
             }
-            assert_eq!((*handle).samples, 0, "muted frames must not advance samples");
+            assert_eq!(
+                (*handle).samples,
+                0,
+                "muted frames must not advance samples"
+            );
 
             // Unmute, then trigger XRUN discontinuity after 120 blocks (38,400 samples).
             ene_set_muted(handle, false);
@@ -1342,7 +1400,7 @@ mod tests {
 
         let mut mic_spec = SyntheticSingleSpec::default();
         mic_spec.class_logits = [-5.0, -5.0, 5.0]; // strong Stop
-        let mic_path = dir.join("mic.ene");
+        let mic_path = dir.join("mic.onnx");
         fs::write(&mic_path, build_synthetic_single_plan(&mic_spec)).unwrap();
 
         let c_mic = CString::new(mic_path.to_str().unwrap()).unwrap();
@@ -1356,8 +1414,7 @@ mod tests {
             playback_window_ms: 0, // MUST disable time-window suppression, NEVER invent 1100 ms!
             ..EchoEnePlanSpec::default()
         };
-        let pcm: [i16; 320] =
-            core::array::from_fn(|i| (((i as f32) * 0.08).sin() * 3500.0) as i16);
+        let pcm: [i16; 320] = core::array::from_fn(|i| (((i as f32) * 0.08).sin() * 3500.0) as i16);
 
         unsafe {
             let mic = ene_open_plan(&spec_zero);
@@ -1371,16 +1428,8 @@ mod tests {
                 let mut res = EchoEneResult::default();
                 let rc = ene_feed_dual(mic, pcm.as_ptr(), &mut res);
                 assert!(rc >= 0);
-                let age = ene_show_filter(
-                    show_ref,
-                    mic,
-                    &pcm,
-                    blk * 320,
-                    false,
-                    false,
-                    0.8,
-                    &mut res,
-                );
+                let age =
+                    ene_show_filter(show_ref, mic, &pcm, blk * 320, false, false, 0.8, &mut res);
                 assert_eq!(
                     res.flags & ECHO_ENE_FLAG_STOP_VETO,
                     0,
@@ -1417,8 +1466,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ene_cabi_w7_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let mic_p = dir.join("mic.ene");
-        let pb_p = dir.join("pb.ene");
+        let mic_p = dir.join("mic.onnx");
+        let pb_p = dir.join("pb.onnx");
         fs::write(&mic_p, &mic_plan).unwrap();
         fs::write(&pb_p, &pb_plan).unwrap();
         let mic_c = CString::new(mic_p.to_str().unwrap()).unwrap();
@@ -1454,82 +1503,207 @@ mod tests {
             // 2. External Stop (render == NULL) held at t=1000 ms, then released off-step at t=1080 ms!
             (*mic).samples = 16_320;
             let mut r0 = EchoEneResult::default();
-            r0.flags = ECHO_ENE_FLAG_STEP | ECHO_ENE_FLAG_STOP_CONFIGURED | ECHO_ENE_FLAG_STOP_ACCEPTED;
+            r0.flags =
+                ECHO_ENE_FLAG_STEP | ECHO_ENE_FLAG_STOP_CONFIGURED | ECHO_ENE_FLAG_STOP_ACCEPTED;
             r0.stop_score = 0.88;
             r0.stop_raw_score = 0.94;
             r0.stop_threshold = 0.573;
             r0.stop_spotter_id = 11;
             r0.decision_hop = 100;
             r0.decision_sample = 16_000;
-            let _ = ene_show_filter(show_ref, mic, ptr::null(), 16_000, false, false, 0.8, &mut r0);
-            assert_eq!(r0.flags & ECHO_ENE_FLAG_STOP_ACCEPTED, 0, "Stop must be held on accept block");
+            let _ = ene_show_filter(
+                show_ref,
+                mic,
+                ptr::null(),
+                16_000,
+                false,
+                false,
+                0.8,
+                &mut r0,
+            );
+            assert_eq!(
+                r0.flags & ECHO_ENE_FLAG_STOP_ACCEPTED,
+                0,
+                "Stop must be held on accept block"
+            );
             assert_eq!(r0.flags & ECHO_ENE_FLAG_STOP_VETO, 0);
 
             // 3 blocks (60 ms) -> still held, off-step result stays empty.
             for b in 1..=3u64 {
                 (*mic).samples = 16_320 + b * 320;
                 let mut r = EchoEneResult::default();
-                let _ = ene_show_filter(show_ref, mic, ptr::null(), 16_000 + b * 320, false, false, 0.8, &mut r);
-                assert_eq!(r.flags & (ECHO_ENE_FLAG_STOP_ACCEPTED | ECHO_ENE_FLAG_STOP_VETO), 0);
+                let _ = ene_show_filter(
+                    show_ref,
+                    mic,
+                    ptr::null(),
+                    16_000 + b * 320,
+                    false,
+                    false,
+                    0.8,
+                    &mut r,
+                );
+                assert_eq!(
+                    r.flags & (ECHO_ENE_FLAG_STOP_ACCEPTED | ECHO_ENE_FLAG_STOP_VETO),
+                    0
+                );
             }
             // 4th block (+80 ms, off-step rc==0): released with full Stop metadata and wake_score untouched!
             (*mic).samples = 16_320 + 4 * 320;
             let mut r_rel = EchoEneResult::default();
-            let _ = ene_show_filter(show_ref, mic, ptr::null(), 16_000 + 4 * 320, false, false, 0.8, &mut r_rel);
-            assert_eq!(r_rel.flags & ECHO_ENE_FLAG_STEP, 0, "off-step flag remains clear");
-            assert_ne!(r_rel.flags & ECHO_ENE_FLAG_STOP_ACCEPTED, 0, "held Stop must release at +80 ms");
+            let _ = ene_show_filter(
+                show_ref,
+                mic,
+                ptr::null(),
+                16_000 + 4 * 320,
+                false,
+                false,
+                0.8,
+                &mut r_rel,
+            );
+            assert_eq!(
+                r_rel.flags & ECHO_ENE_FLAG_STEP,
+                0,
+                "off-step flag remains clear"
+            );
+            assert_ne!(
+                r_rel.flags & ECHO_ENE_FLAG_STOP_ACCEPTED,
+                0,
+                "held Stop must release at +80 ms"
+            );
             assert_ne!(r_rel.flags & ECHO_ENE_FLAG_STOP_CONFIGURED, 0);
             assert_eq!(r_rel.stop_spotter_id, 11);
             assert!((r_rel.stop_score - 0.88).abs() < 1e-6);
             assert_eq!(r_rel.decision_hop, 100);
-            assert_eq!(r_rel.wake_score, 0.0, "off-step release must not modify wake_score");
+            assert_eq!(
+                r_rel.wake_score, 0.0,
+                "off-step release must not modify wake_score"
+            );
             assert_eq!(r_rel.stop_lag_samples, (16_320 + 4 * 320 - 16_000) as i32);
 
             // 3. Alarm / clean playback-end (!muted && disabled) flushes held Stop immediately!
             let mut r_h2 = r0;
-            r_h2.flags = ECHO_ENE_FLAG_STEP | ECHO_ENE_FLAG_STOP_CONFIGURED | ECHO_ENE_FLAG_STOP_ACCEPTED;
-            let _ = ene_show_filter(show_ref, mic, ptr::null(), 16_000 + 5 * 320, false, false, 0.8, &mut r_h2);
+            r_h2.flags =
+                ECHO_ENE_FLAG_STEP | ECHO_ENE_FLAG_STOP_CONFIGURED | ECHO_ENE_FLAG_STOP_ACCEPTED;
+            let _ = ene_show_filter(
+                show_ref,
+                mic,
+                ptr::null(),
+                16_000 + 5 * 320,
+                false,
+                false,
+                0.8,
+                &mut r_h2,
+            );
             assert_eq!(r_h2.flags & ECHO_ENE_FLAG_STOP_ACCEPTED, 0);
             let mut r_flush = EchoEneResult::default();
-            let _ = ene_show_filter(show_ref, mic, ptr::null(), 16_000 + 6 * 320, false, true, 0.8, &mut r_flush);
-            assert_ne!(r_flush.flags & ECHO_ENE_FLAG_STOP_ACCEPTED, 0, "alarm/clean-end must flush held Stop");
+            let _ = ene_show_filter(
+                show_ref,
+                mic,
+                ptr::null(),
+                16_000 + 6 * 320,
+                false,
+                true,
+                0.8,
+                &mut r_flush,
+            );
+            assert_ne!(
+                r_flush.flags & ECHO_ENE_FLAG_STOP_ACCEPTED,
+                0,
+                "alarm/clean-end must flush held Stop"
+            );
 
             // 4. Muted (ene_set_muted(true) + disabled) drops held Stop cleanly (zero stale leak)!
             let mut r_h3 = r0;
-            r_h3.flags = ECHO_ENE_FLAG_STEP | ECHO_ENE_FLAG_STOP_CONFIGURED | ECHO_ENE_FLAG_STOP_ACCEPTED;
-            let _ = ene_show_filter(show_ref, mic, ptr::null(), 16_000 + 7 * 320, false, false, 0.8, &mut r_h3);
+            r_h3.flags =
+                ECHO_ENE_FLAG_STEP | ECHO_ENE_FLAG_STOP_CONFIGURED | ECHO_ENE_FLAG_STOP_ACCEPTED;
+            let _ = ene_show_filter(
+                show_ref,
+                mic,
+                ptr::null(),
+                16_000 + 7 * 320,
+                false,
+                false,
+                0.8,
+                &mut r_h3,
+            );
             assert_eq!(r_h3.flags & ECHO_ENE_FLAG_STOP_ACCEPTED, 0);
             ene_set_muted(mic, true);
             let mut r_mute = EchoEneResult::default();
-            let _ = ene_show_filter(show_ref, mic, ptr::null(), 16_000 + 8 * 320, false, true, 0.8, &mut r_mute);
-            assert_eq!(r_mute.flags & (ECHO_ENE_FLAG_STOP_ACCEPTED | ECHO_ENE_FLAG_STOP_VETO), 0);
+            let _ = ene_show_filter(
+                show_ref,
+                mic,
+                ptr::null(),
+                16_000 + 8 * 320,
+                false,
+                true,
+                0.8,
+                &mut r_mute,
+            );
+            assert_eq!(
+                r_mute.flags & (ECHO_ENE_FLAG_STOP_ACCEPTED | ECHO_ENE_FLAG_STOP_VETO),
+                0
+            );
             ene_set_muted(mic, false);
 
             // 5. Late render hit within 80 ms retroactively vetoes held Stop off-step!
             let pos = 32_000u64;
             for b in 0..3u64 {
                 let mut r = EchoEneResult::default();
-                let _ = ene_show_filter(show_ref, mic, &pcm, pos + b * 320, false, false, 0.8, &mut r);
+                let _ = ene_show_filter(
+                    show_ref,
+                    mic,
+                    &pcm,
+                    pos + b * 320,
+                    false,
+                    false,
+                    0.8,
+                    &mut r,
+                );
             }
             let mut r_h4 = r0;
-            r_h4.flags = ECHO_ENE_FLAG_STEP | ECHO_ENE_FLAG_STOP_CONFIGURED | ECHO_ENE_FLAG_STOP_ACCEPTED;
-            let _ = ene_show_filter(show_ref, mic, &pcm, pos + 3 * 320, false, false, 0.8, &mut r_h4);
+            r_h4.flags =
+                ECHO_ENE_FLAG_STEP | ECHO_ENE_FLAG_STOP_CONFIGURED | ECHO_ENE_FLAG_STOP_ACCEPTED;
+            let _ = ene_show_filter(
+                show_ref,
+                mic,
+                &pcm,
+                pos + 3 * 320,
+                false,
+                false,
+                0.8,
+                &mut r_h4,
+            );
             assert_eq!(r_h4.flags & ECHO_ENE_FLAG_STOP_ACCEPTED, 0);
             let mut saw_retro_veto = false;
             for b in 4..=8u64 {
                 let mut r = EchoEneResult::default();
-                let _ = ene_show_filter(show_ref, mic, &pcm, pos + b * 320, false, false, 0.8, &mut r);
+                let _ = ene_show_filter(
+                    show_ref,
+                    mic,
+                    &pcm,
+                    pos + b * 320,
+                    false,
+                    false,
+                    0.8,
+                    &mut r,
+                );
                 if (r.flags & ECHO_ENE_FLAG_STOP_VETO) != 0 {
                     // STOP_ACCEPTED stays set alongside STOP_VETO (matching sync veto).
                     assert_ne!(r.flags & ECHO_ENE_FLAG_STOP_ACCEPTED, 0);
                     assert_ne!(r.flags & ECHO_ENE_FLAG_STOP_CONFIGURED, 0);
                     assert_eq!(r.stop_spotter_id, 11);
-                    assert_eq!(r.stop_rejection, ene_runtime::RejectionReason::PlaybackSuppressed as u8);
+                    assert_eq!(
+                        r.stop_rejection,
+                        ene_runtime::RejectionReason::PlaybackSuppressed as u8
+                    );
                     saw_retro_veto = true;
                     break;
                 }
             }
-            assert!(saw_retro_veto, "late render hit within 80 ms must retroactively veto via C ABI");
+            assert!(
+                saw_retro_veto,
+                "late render hit within 80 ms must retroactively veto via C ABI"
+            );
 
             ene_show_close(show_ref);
             ene_close(mic);

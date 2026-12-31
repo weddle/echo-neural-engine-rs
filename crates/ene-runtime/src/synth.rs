@@ -1,18 +1,12 @@
-//! Public-safe synthetic `ENE1` v1.0 plan builders for standalone testing and offline demos.
-//!
-//! Produces strictly valid, CRC32-verified, 64-byte-aligned `ENE1` binary plans with zero
-//! proprietary weights or private fixtures. Supports:
-//! - Single-stage `step_hops * 64 -> [3, 2]` wake (+ optional Stop) plans (e.g. 6-hop)
-//! - Two-stage encoder (`step_hops * 64 -> 100`) + multi-word head (`100 -> [15, 2]`) plans
-//! - Playback-role (`"playback"`) single-stage or two-stage reference plans
-//! - 20-bin -> 12-class AED plans
+//! Synthetic ONNX models for testing and offline demos. The graphs use unpacked
+//! int8 weights and the same HybridGemm import path as streaming models.
 
-use ene_format::{
-    align_up, compute_row_sums_i32, pack_i8_nr4_k16, ActKind, DType, EneBuilder, IoEntry, OpCode,
-    OpDesc, TensorDesc, ARCH_GENERIC, EPILOGUE_RELU, NO_OFFSET, TENSOR_FLAG_INPUT,
-    TENSOR_FLAG_OUTPUT,
+use ene_format::onnx::{
+    AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, StringStringEntryProto,
+    TensorProto, ValueInfoProto,
 };
 use ene_frontend::{AED_NUM_BINS, ODYSSEY_NUM_BINS};
+use serde_json::{json, Value};
 
 use crate::aed::AED_NUM_CLASSES;
 use crate::odyssey::{ODYSSEY_EMB_DIM, ODYSSEY_FRAMES_PER_STEP, ODYSSEY_MSWW_CLASSES};
@@ -23,7 +17,7 @@ use crate::reducer::STANDALONE_FRAMES_PER_STEP;
 pub const SYNTHETIC_BUNDLE_SHA256: &str =
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-/// Options for building a synthetic single-stage wake (+ optional Stop) `ENE1` plan.
+/// Options for building a synthetic single-stage wake (+ optional Stop) model.
 #[derive(Clone, Debug)]
 pub struct SyntheticSingleSpec {
     pub model_id: String,
@@ -58,679 +52,340 @@ impl Default for SyntheticSingleSpec {
     }
 }
 
-fn append_cpunk_gemm_weights(
-    b: &mut EneBuilder,
-    w: &[i8],
-    rows: usize,
-    cols: usize,
-    w_scale: f32,
-    bias: &[f32],
-) -> (u64, u64) {
-    let aligned = align_up(b.weight_blob.len(), 64);
-    b.weight_blob.resize(aligned, 0);
-    let w_off = b.weight_blob.len() as u64;
-    let packed = pack_i8_nr4_k16(w, rows, cols);
-    for &v in &packed {
-        b.weight_blob.push(v as u8);
+fn int_attr(name: &str, i: i64) -> AttributeProto {
+    AttributeProto {
+        name: name.into(),
+        i,
+        r#type: 2, // INT
+        ..Default::default()
     }
-    let meta_aligned = align_up(b.weight_blob.len(), 64);
-    b.weight_blob.resize(meta_aligned, 0);
-    let meta_off = b.weight_blob.len() as u64;
-    let n_pad = align_up(rows, 4);
-    let sums = compute_row_sums_i32(w, rows, cols);
-    for r in 0..n_pad {
-        let s = if r < rows { w_scale } else { 0.0 };
-        b.weight_blob.extend_from_slice(&s.to_le_bytes());
-    }
-    for _ in 0..n_pad {
-        b.weight_blob.extend_from_slice(&0_i32.to_le_bytes());
-    }
-    for r in 0..n_pad {
-        let s = if r < rows { sums[r] } else { 0 };
-        b.weight_blob.extend_from_slice(&s.to_le_bytes());
-    }
-    for r in 0..n_pad {
-        let bv = if r < rows {
-            bias.get(r).copied().unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        b.weight_blob.extend_from_slice(&bv.to_le_bytes());
-    }
-    (w_off, meta_off)
 }
 
-/// Builds a valid synthetic single-stage `ENE1` plan (`[1, step_hops * 64] -> [1, 3], [1, 2]`)
-/// with an embedded `spotter_bundle` v1 manifest.
+struct Network {
+    graph: GraphProto,
+    features: &'static str,
+    width: usize,
+}
+
+impl Network {
+    fn new(input: &'static str, shape: &[usize]) -> Self {
+        let mut graph = GraphProto {
+            input: vec![ValueInfoProto::f32(input, shape)],
+            ..Default::default()
+        };
+        let features = if shape.len() == 3 {
+            graph.node.push(NodeProto {
+                op_type: "Flatten".into(),
+                input: vec![input.into()],
+                output: vec!["frames".into()],
+                attribute: vec![int_attr("axis", 1)],
+                ..Default::default()
+            });
+            "frames"
+        } else {
+            input
+        };
+        Self {
+            graph,
+            features,
+            width: shape[1..].iter().product(),
+        }
+    }
+
+    // Each output has an independent projection from the same feature vector.
+    fn project(&mut self, output: &str, bias: &[f32], weights: Option<&[i8]>, act: Option<&str>) {
+        const FLOAT: i32 = 1;
+        const INT8: i32 = 3;
+        const INT32: i32 = 6;
+        let n = bias.len();
+        let k = self.width;
+        let (raw_data, sums) = match weights {
+            Some(w) => {
+                assert_eq!(w.len(), n * k);
+                let sums = w
+                    .chunks_exact(k)
+                    .map(|row| row.iter().map(|&x| i32::from(x)).sum())
+                    .collect();
+                (w.iter().map(|&x| x as u8).collect(), sums)
+            }
+            None => (vec![0; n * k], vec![0; n]),
+        };
+        let vector = |suffix: &str, data_type| TensorProto {
+            name: format!("{output}.{suffix}"),
+            data_type,
+            dims: vec![n as i64],
+            ..Default::default()
+        };
+        let mut input = vec![self.features.into()];
+        for tensor in [
+            TensorProto {
+                name: format!("{output}.weight"),
+                dims: vec![n as i64, k as i64],
+                data_type: INT8,
+                raw_data,
+                ..Default::default()
+            },
+            TensorProto {
+                float_data: vec![0.005; n],
+                ..vector("scale", FLOAT)
+            },
+            TensorProto {
+                int32_data: vec![0; n],
+                ..vector("zero_point", INT32)
+            },
+            TensorProto {
+                int32_data: sums,
+                ..vector("row_sum", INT32)
+            },
+            TensorProto {
+                float_data: bias.to_vec(),
+                ..vector("bias", FLOAT)
+            },
+        ] {
+            input.push(tensor.name.clone());
+            self.graph.initializer.push(tensor);
+        }
+        let projected = if act.is_some() {
+            format!("{output}.logits")
+        } else {
+            output.into()
+        };
+        self.graph.node.push(NodeProto {
+            op_type: "HybridGemm".into(),
+            input,
+            output: vec![projected.clone()],
+            attribute: vec![int_attr("transB", 1)],
+            ..Default::default()
+        });
+        if let Some(op) = act {
+            self.graph.node.push(NodeProto {
+                op_type: op.into(),
+                input: vec![projected],
+                output: vec![output.into()],
+                attribute: if op == "Softmax" {
+                    vec![int_attr("axis", -1)]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            });
+        }
+        self.graph.output.push(ValueInfoProto::f32(output, &[1, n]));
+    }
+
+    fn encode(mut self, id: &str, hops: usize, bundle: Option<String>) -> Vec<u8> {
+        self.graph.name = id.into();
+        let prop = |key: &str, value| StringStringEntryProto {
+            key: key.into(),
+            value,
+        };
+        let mut metadata_props = vec![
+            prop("model_id", id.into()),
+            prop("step_ms", (hops * 10).to_string()),
+        ];
+        if let Some(bundle) = bundle {
+            metadata_props.push(prop("spotter_bundle", bundle));
+        }
+        ModelProto {
+            ir_version: 7,
+            opset_import: vec![OperatorSetIdProto {
+                domain: String::new(),
+                version: 13,
+            }],
+            graph: Some(self.graph),
+            metadata_props,
+            ..Default::default()
+        }
+        .encode_bytes()
+    }
+}
+
+fn bundle(role: StreamRole) -> Value {
+    json!({
+        "schema_version": 1,
+        "role": role.as_str(),
+        "bundle_sha256": SYNTHETIC_BUNDLE_SHA256,
+        "sample_rate": 16000,
+        "hop_ms": 10,
+        "blockers": [],
+        "spotters": {}
+    })
+}
+
+fn state_machine(labels: &[&str], stop: bool, timeout: u64) -> Value {
+    let mut rules: Vec<_> = labels
+        .iter()
+        .map(|label| json!({"name": label, "next": "awake"}))
+        .collect();
+    let sleep = json!({"rules": rules});
+    if stop {
+        rules.push(json!({"name": "STOP", "next": "sleep"}));
+    }
+    json!({
+        "initial": "sleep",
+        "sleep": sleep,
+        "awake": {"rules": rules, "timeout": {"duration": timeout, "next": "sleep"}}
+    })
+}
+
+fn component(scores: &str, index: usize, timing: Option<&str>) -> Value {
+    let mut word = json!({
+        "scorer-output-component": {"name": scores},
+        "scorer-index": index
+    });
+    if let Some(name) = timing {
+        word["keyword-start-end-component"] = json!({"name": name});
+        word["keyword-start-scorer-index"] = json!(0);
+        word["keyword-end-scorer-index"] = json!(1);
+    }
+    word
+}
+
+fn spotter(label: &str, word: Value, decay: f32, accept: f32, notify: Option<f32>) -> Value {
+    let mut thresholds = json!({"accept-threshold": accept});
+    if let Some(v) = notify {
+        thresholds["notify-threshold"] = json!(v);
+    }
+    json!({
+        "name": label,
+        "classifier": {"type": "exponential-decay", "decay-rate": decay},
+        "spotter": {
+            "lock-period": 100,
+            "classification-thresholds": thresholds,
+            "word-component-array": [word]
+        }
+    })
+}
+
+/// Single-stage ONNX model with an embedded `spotter_bundle` v1 manifest.
 pub fn build_synthetic_single_plan(spec: &SyntheticSingleSpec) -> Vec<u8> {
     build_single_plan(spec, false)
 }
 
 #[cfg(test)]
 pub(crate) fn stop_only_plan() -> Vec<u8> {
-    build_single_plan(&SyntheticSingleSpec {
-        class_logits: [-5.0, -5.0, 5.0],
-        ..SyntheticSingleSpec::default()
-    }, true)
+    build_single_plan(
+        &SyntheticSingleSpec {
+            class_logits: [-5.0, -5.0, 5.0],
+            ..SyntheticSingleSpec::default()
+        },
+        true,
+    )
 }
 
 fn build_single_plan(spec: &SyntheticSingleSpec, stop_only: bool) -> Vec<u8> {
-    let step_hops = spec.step_hops.max(1);
-    let in_len = step_hops * ODYSSEY_NUM_BINS;
-    let wake_upper = spec.wake_label.to_ascii_uppercase();
-    let wake_notify_json = spec
-        .wake_notify
-        .map_or_else(String::new, |v| format!(r#", "notify-threshold": {v:e}"#));
-    let stop_notify_json = spec
-        .stop_notify
-        .map_or_else(String::new, |v| format!(r#", "notify-threshold": {v:e}"#));
-
-    let stop_spotter_json = if spec.include_stop {
-        format!(
-            r#",
-            "STOP": {{
-              "name": "STOP",
-              "classifier": {{"type": "exponential-decay", "decay-rate": 0.5}},
-              "spotter": {{
-                "lock-period": 100,
-                "classification-thresholds": {{"accept-threshold": {:e}{stop_notify_json}}},
-                "word-component-array": [{{
-                  "scorer-output-component": {{"name": "output_ww_score"}},
-                  "scorer-index": 2,
-                  "keyword-start-end-component": {{"name": "output_se"}},
-                  "keyword-start-scorer-index": 0,
-                  "keyword-end-scorer-index": 1
-                }}]
-              }}
-            }}"#,
-            spec.stop_accept
-        )
-    } else {
-        String::new()
-    };
-
-    let awake_stop_rule = if spec.include_stop {
-        r#", {"name": "STOP", "next": "sleep"}"#
-    } else {
-        ""
-    };
-
-    let spotter_config = if stop_only {
-        format!(r#""spotters": {{{}}}"#, stop_spotter_json.trim_start_matches(','))
-    } else {
-        format!(r#"
-            "spotters": {{
-              "{wake_upper}": {{
-                "name": "{wake_upper}",
-                "classifier": {{"type": "exponential-decay", "decay-rate": 0.5}},
-                "spotter": {{
-                  "lock-period": 100,
-                  "classification-thresholds": {{
-                    "accept-threshold": {wake_accept:e}{wake_notify_json},
-                    "overrides": [
-                      {{"clientProperties": [{{"name": "AlarmState", "equals": 1}}], "accept-threshold": {alarm_accept:e}}}
-                    ]
-                  }},
-                  "word-component-array": [{{
-                    "scorer-output-component": {{"name": "output_ww_score"}},
-                    "scorer-index": 1,
-                    "keyword-start-end-component": {{"name": "output_se"}},
-                    "keyword-start-scorer-index": 0,
-                    "keyword-end-scorer-index": 1
-                  }}]
-                }}
-              }}{stop_spotter_json}
-            }},
-            "state_machine": {{
-              "initial": "sleep",
-              "sleep": {{"rules": [{{"name": "{wake_upper}", "next": "awake"}}]}},
-              "awake": {{
-                "rules": [
-                  {{"name": "{wake_upper}", "next": "awake"}}{awake_stop_rule}
-                ],
-                "timeout": {{"duration": {timeout}, "next": "sleep"}}
-              }}
-            }}"#,
-            wake_accept = spec.wake_accept,
-            alarm_accept = (spec.wake_accept * 0.75).max(0.05),
-            timeout = spec.awake_timeout_hops,
-        )
-    };
-    let meta = format!(
-        r#"{{
-          "model_id": "{model_id}",
-          "quant_scheme": "cpunk_i8_synthetic",
-          "inputs": [{{"name": "input_feats", "shape": [1, {step_hops}, 64]}}],
-          "outputs": [
-            {{"name": "output_ww_score", "shape": [1, 3]}},
-            {{"name": "output_se", "shape": [1, 2]}}
-          ],
-          "spotter_bundle": {{
-            "schema_version": 1,
-            "role": "{role}",
-            "bundle_sha256": "{SYNTHETIC_BUNDLE_SHA256}",
-            "keyword_config": "synthetic/kw.cfg.json",
-            "sample_rate": 16000,
-            "hop_ms": 10,
-            "blockers": [],{spotter_config}
-          }}
-        }}"#,
-        model_id = spec.model_id,
-        role = spec.role.as_str(),
-    );
-
-    let in_bytes = (in_len * 4) as u32;
-    let out_ww_off = align_up(in_bytes as usize, 64) as u32;
-    let out_se_off = align_up(out_ww_off as usize + 16, 64) as u32;
-    let peak_arena = align_up(out_se_off as usize + 16, 64) as u32;
-
-    let mut b = EneBuilder::new();
-    b.arch_target = ARCH_GENERIC;
-    b.peak_arena_bytes = peak_arena;
-    b.max_batch_m = step_hops as u16;
-    b.step_ms_x10 = (step_hops * 100) as u16;
-    b.metadata_json = Some(meta);
-
-    b.tensors.push(TensorDesc {
-        arena_offset: 0,
-        byte_len: in_bytes,
-        dims: [1, in_len as u16, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_INPUT,
-        reserved: 0,
-        id: 0,
-        name_hash: 1,
-        reserved2: 0,
-    });
-    b.tensors.push(TensorDesc {
-        arena_offset: out_ww_off,
-        byte_len: 12,
-        dims: [1, 3, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_OUTPUT,
-        reserved: 0,
-        id: 1,
-        name_hash: 2,
-        reserved2: 0,
-    });
-    b.tensors.push(TensorDesc {
-        arena_offset: out_se_off,
-        byte_len: 8,
-        dims: [1, 2, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_OUTPUT,
-        reserved: 0,
-        id: 2,
-        name_hash: 3,
-        reserved2: 0,
-    });
-    for (tid, dir, cols) in [(0, 0, in_len as u16), (1, 1, 3u16), (2, 1, 2u16)] {
-        b.io_table.extend_from_slice(
-            &IoEntry {
-                tensor_id: tid,
-                direction: dir,
-                rank: 2,
-                reserved: 0,
-                dims: [1, cols, 0, 0],
-            }
-            .to_le_bytes(),
-        );
+    let mut profile = bundle(spec.role);
+    profile["keyword_config"] = json!("synthetic/kw.cfg.json");
+    let word = |i| component("output_ww_score", i, Some("output_se"));
+    if !stop_only {
+        let label = spec.wake_label.to_ascii_uppercase();
+        let mut wake = spotter(&label, word(1), 0.5, spec.wake_accept, spec.wake_notify);
+        wake["spotter"]["classification-thresholds"]["overrides"] = json!([{
+            "clientProperties": [{"name": "AlarmState", "equals": 1}],
+            "accept-threshold": (spec.wake_accept * 0.75).max(0.05)
+        }]);
+        profile["spotters"][&label] = wake;
+        profile["state_machine"] =
+            state_machine(&[&label], spec.include_stop, spec.awake_timeout_hops);
     }
-
-    // Zero weights + configurable bias logits -> deterministic probabilities after Softmax.
-    let w_ww = vec![0i8; 3 * in_len];
-    let (w_ww_off, m_ww_off) =
-        append_cpunk_gemm_weights(&mut b, &w_ww, 3, in_len, 1e-4, &spec.class_logits);
-    let w_se = vec![0i8; 2 * in_len];
-    let (w_se_off, m_se_off) =
-        append_cpunk_gemm_weights(&mut b, &w_se, 2, in_len, 1e-4, &[0.25, 0.75]);
-
-    b.ops.push(OpDesc {
-        opcode: OpCode::HybridGemmFused as u8,
-        quant_dtype: DType::I8 as u8,
-        src0: 0,
-        dst: 1,
-        m: 1,
-        k: in_len as u16,
-        n: 3,
-        weight_off: w_ww_off,
-        meta_off: m_ww_off,
-        aux_off: NO_OFFSET,
-        ..OpDesc::default()
-    });
-    b.ops.push(OpDesc {
-        opcode: OpCode::ElementwiseAct as u8,
-        quant_dtype: DType::F32 as u8,
-        src0: 1,
-        dst: 1,
-        m: 1,
-        k: 3,
-        n: 3,
-        param0: ActKind::Softmax as u32,
-        ..OpDesc::default()
-    });
-    b.ops.push(OpDesc {
-        opcode: OpCode::HybridGemmFused as u8,
-        quant_dtype: DType::I8 as u8,
-        src0: 0,
-        dst: 2,
-        m: 1,
-        k: in_len as u16,
-        n: 2,
-        weight_off: w_se_off,
-        meta_off: m_se_off,
-        aux_off: NO_OFFSET,
-        ..OpDesc::default()
-    });
-
-    b.build().expect("synthetic single ENE1 plan must build")
+    if spec.include_stop {
+        profile["spotters"]["STOP"] =
+            spotter("STOP", word(2), 0.5, spec.stop_accept, spec.stop_notify);
+    }
+    single_onnx(spec, profile.to_string(), None)
 }
 
-/// Builds a valid synthetic two-stage Odyssey-layout encoder (`8*64 -> 100`) and multi-word head
-/// (`100 -> [15, 2]`) with AMAZON, COMPUTER, HEY_DISNEY, ZIGGY, and STOP in `spotter_bundle` v1.
+/// Single-stage model with caller-supplied `spotter_bundle` JSON. Uses only the
+/// model ID, hop count and bias logits from `spec`. Optional classifier weights
+/// are row-major `[3, step_hops * 64]` int8 at scale 0.005; omitted means zero.
+pub fn build_synthetic_single_onnx(
+    spec: &SyntheticSingleSpec,
+    spotter_bundle: &str,
+    weights: Option<&[i8]>,
+) -> Vec<u8> {
+    single_onnx(spec, spotter_bundle.into(), weights)
+}
+
+fn single_onnx(spec: &SyntheticSingleSpec, profile: String, weights: Option<&[i8]>) -> Vec<u8> {
+    let hops = spec.step_hops.max(1);
+    let mut net = Network::new("input_feats", &[1, hops, ODYSSEY_NUM_BINS]);
+    net.project(
+        "output_ww_score",
+        &spec.class_logits,
+        weights,
+        Some("Softmax"),
+    );
+    net.project("output_se", &[0.25, 0.75], None, None);
+    net.encode(&spec.model_id, hops, Some(profile))
+}
+
+/// Odyssey-layout encoder and multi-word head with AMAZON, COMPUTER, HEY_DISNEY, ZIGGY and STOP.
 pub fn build_synthetic_odyssey_plans(
     role: StreamRole,
     class_logits: &[f32; ODYSSEY_MSWW_CLASSES],
 ) -> (Vec<u8>, Vec<u8>) {
-    // 1. Encoder: [1, 8*64] -> [1, 100]
-    let enc_in = ODYSSEY_FRAMES_PER_STEP * ODYSSEY_NUM_BINS;
-    let enc_in_bytes = (enc_in * 4) as u32;
-    let enc_out_off = align_up(enc_in_bytes as usize, 64) as u32;
-    let enc_arena = align_up(enc_out_off as usize + ODYSSEY_EMB_DIM * 4, 64) as u32;
-
-    let mut enc = EneBuilder::new();
-    enc.arch_target = ARCH_GENERIC;
-    enc.peak_arena_bytes = enc_arena;
-    enc.max_batch_m = ODYSSEY_FRAMES_PER_STEP as u16;
-    enc.step_ms_x10 = 800;
-    enc.metadata_json = Some(
-        r#"{"model_id":"synthetic_odyssey_encoder","inputs":[{"name":"input_feats","shape":[1,8,64]}],"outputs":[{"name":"encoder_embeddings","shape":[1,1,100]}]}"#.to_string(),
+    let mut enc = Network::new(
+        "input_feats",
+        &[1, ODYSSEY_FRAMES_PER_STEP, ODYSSEY_NUM_BINS],
     );
-    enc.tensors.push(TensorDesc {
-        arena_offset: 0,
-        byte_len: enc_in_bytes,
-        dims: [1, enc_in as u16, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_INPUT,
-        reserved: 0,
-        id: 0,
-        name_hash: 1,
-        reserved2: 0,
-    });
-    enc.tensors.push(TensorDesc {
-        arena_offset: enc_out_off,
-        byte_len: (ODYSSEY_EMB_DIM * 4) as u32,
-        dims: [1, ODYSSEY_EMB_DIM as u16, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_OUTPUT,
-        reserved: 0,
-        id: 1,
-        name_hash: 2,
-        reserved2: 0,
-    });
-    for (tid, dir, cols) in [(0, 0, enc_in as u16), (1, 1, ODYSSEY_EMB_DIM as u16)] {
-        enc.io_table.extend_from_slice(
-            &IoEntry {
-                tensor_id: tid,
-                direction: dir,
-                rank: 2,
-                reserved: 0,
-                dims: [1, cols, 0, 0],
-            }
-            .to_le_bytes(),
-        );
-    }
-    let w_enc = vec![0i8; ODYSSEY_EMB_DIM * enc_in];
-    let b_enc = vec![0.1_f32; ODYSSEY_EMB_DIM];
-    let (we_off, me_off) =
-        append_cpunk_gemm_weights(&mut enc, &w_enc, ODYSSEY_EMB_DIM, enc_in, 1e-4, &b_enc);
-    enc.ops.push(OpDesc {
-        opcode: OpCode::HybridGemmFused as u8,
-        epilogue_flags: EPILOGUE_RELU,
-        quant_dtype: DType::I8 as u8,
-        src0: 0,
-        dst: 1,
-        m: 1,
-        k: enc_in as u16,
-        n: ODYSSEY_EMB_DIM as u16,
-        weight_off: we_off,
-        meta_off: me_off,
-        aux_off: NO_OFFSET,
-        ..OpDesc::default()
-    });
-    let enc_bytes = enc.build().expect("synthetic encoder must build");
-
-    // 2. Head: [1, 100] -> [1, 15], [1, 2]
-    let head_meta = format!(
-        r#"{{
-          "model_id": "synthetic_odyssey_msww",
-          "inputs": [{{"name": "encoder_embeddings", "shape": [1, 100]}}],
-          "outputs": [
-            {{"name": "msww/posteriors", "shape": [1, 15]}},
-            {{"name": "mww/start_end", "shape": [1, 2]}}
-          ],
-          "spotter_bundle": {{
-            "schema_version": 1,
-            "role": "{role}",
-            "bundle_sha256": "{SYNTHETIC_BUNDLE_SHA256}",
-            "keyword_config": "synthetic/odyssey/kw.cfg.json",
-            "sample_rate": 16000,
-            "hop_ms": 10,
-            "blockers": [],
-            "spotters": {{
-              "AMAZON": {{
-                "name": "AMAZON",
-                "classifier": {{"type": "exponential-decay", "decay-rate": 0.6}},
-                "spotter": {{
-                  "lock-period": 100,
-                  "classification-thresholds": {{"accept-threshold": 0.576, "notify-threshold": 0.203}},
-                  "word-component-array": [{{
-                    "scorer-output-component": {{"name": "msww/posteriors"}},
-                    "scorer-index": 5,
-                    "keyword-start-end-component": {{"name": "mww/start_end"}},
-                    "keyword-start-scorer-index": 0,
-                    "keyword-end-scorer-index": 1
-                  }}]
-                }}
-              }},
-              "COMPUTER": {{
-                "name": "COMPUTER",
-                "classifier": {{"type": "exponential-decay", "decay-rate": 0.6}},
-                "spotter": {{
-                  "lock-period": 100,
-                  "classification-thresholds": {{"accept-threshold": 0.523, "notify-threshold": 0.12}},
-                  "word-component-array": [{{
-                    "scorer-output-component": {{"name": "msww/posteriors"}},
-                    "scorer-index": 7,
-                    "keyword-start-end-component": {{"name": "mww/start_end"}},
-                    "keyword-start-scorer-index": 0,
-                    "keyword-end-scorer-index": 1
-                  }}]
-                }}
-              }},
-              "HEY_DISNEY": {{
-                "name": "HEY_DISNEY",
-                "classifier": {{"type": "weighted-geometric-average-aggregator", "weights": [1.0, 1.0]}},
-                "spotter": {{
-                  "lock-period": 100,
-                  "classification-thresholds": {{"accept-threshold": 0.35, "notify-threshold": 0.10}},
-                  "posterior-smoothers": [
-                    {{"type": "exponential-decay", "decay-rate": 0.0}},
-                    {{"type": "exponential-decay", "decay-rate": 0.0}}
-                  ],
-                  "word-component-array": [
-                    {{
-                      "scorer-output-component": {{"name": "msww/posteriors"}},
-                      "scorer-index": 3,
-                      "word-score-history-size": 100,
-                      "keyword-start-end-component": {{"name": "mww/start_end"}},
-                      "keyword-start-scorer-index": 0,
-                      "keyword-end-scorer-index": 1
-                    }},
-                    {{
-                      "scorer-output-component": {{"name": "msww/posteriors"}},
-                      "scorer-index": 11,
-                      "word-score-history-size": 1,
-                      "keyword-start-end-component": {{"name": "mww/start_end"}},
-                      "keyword-start-scorer-index": 0,
-                      "keyword-end-scorer-index": 1
-                    }}
-                  ]
-                }}
-              }},
-              "ZIGGY": {{
-                "name": "ZIGGY",
-                "classifier": {{"type": "exponential-decay", "decay-rate": 0.0}},
-                "spotter": {{
-                  "lock-period": 100,
-                  "classification-thresholds": {{"accept-threshold": 0.845, "notify-threshold": 0.10}},
-                  "word-component-array": [{{
-                    "scorer-output-component": {{"name": "msww/posteriors"}},
-                    "scorer-index": 14,
-                    "keyword-start-end-component": {{"name": "mww/start_end"}},
-                    "keyword-start-scorer-index": 0,
-                    "keyword-end-scorer-index": 1
-                  }}]
-                }}
-              }},
-              "STOP": {{
-                "name": "STOP",
-                "classifier": {{"type": "exponential-decay", "decay-rate": 0.3}},
-                "spotter": {{
-                  "lock-period": 100,
-                  "classification-thresholds": {{"accept-threshold": 0.573}},
-                  "word-component-array": [{{
-                    "scorer-output-component": {{"name": "msww/posteriors"}},
-                    "scorer-index": 2,
-                    "keyword-start-end-component": {{"name": "mww/start_end"}},
-                    "keyword-start-scorer-index": 0,
-                    "keyword-end-scorer-index": 1
-                  }}]
-                }}
-              }}
-            }},
-            "state_machine": {{
-              "initial": "sleep",
-              "sleep": {{"rules": [
-                {{"name": "AMAZON", "next": "awake"}},
-                {{"name": "COMPUTER", "next": "awake"}},
-                {{"name": "HEY_DISNEY", "next": "awake"}},
-                {{"name": "ZIGGY", "next": "awake"}}
-              ]}},
-              "awake": {{
-                "rules": [
-                  {{"name": "AMAZON", "next": "awake"}},
-                  {{"name": "COMPUTER", "next": "awake"}},
-                  {{"name": "HEY_DISNEY", "next": "awake"}},
-                  {{"name": "ZIGGY", "next": "awake"}},
-                  {{"name": "STOP", "next": "sleep"}}
-                ],
-                "timeout": {{"duration": 175, "next": "sleep"}}
-              }}
-            }}
-          }}
-        }}"#,
-        role = role.as_str(),
+    enc.project(
+        "encoder_embeddings",
+        &[0.1; ODYSSEY_EMB_DIM],
+        None,
+        Some("Relu"),
     );
 
-    let mut head = EneBuilder::new();
-    head.arch_target = ARCH_GENERIC;
-    head.peak_arena_bytes = 1024;
-    head.max_batch_m = 1;
-    head.step_ms_x10 = 800;
-    head.metadata_json = Some(head_meta);
-
-    head.tensors.push(TensorDesc {
-        arena_offset: 0,
-        byte_len: (ODYSSEY_EMB_DIM * 4) as u32,
-        dims: [1, ODYSSEY_EMB_DIM as u16, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_INPUT,
-        reserved: 0,
-        id: 0,
-        name_hash: 1,
-        reserved2: 0,
-    });
-    head.tensors.push(TensorDesc {
-        arena_offset: 512,
-        byte_len: (ODYSSEY_MSWW_CLASSES * 4) as u32,
-        dims: [1, ODYSSEY_MSWW_CLASSES as u16, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_OUTPUT,
-        reserved: 0,
-        id: 1,
-        name_hash: 2,
-        reserved2: 0,
-    });
-    head.tensors.push(TensorDesc {
-        arena_offset: 640,
-        byte_len: 8,
-        dims: [1, 2, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_OUTPUT,
-        reserved: 0,
-        id: 2,
-        name_hash: 3,
-        reserved2: 0,
-    });
-    for (tid, dir, cols) in [
-        (0, 0, ODYSSEY_EMB_DIM as u16),
-        (1, 1, ODYSSEY_MSWW_CLASSES as u16),
-        (2, 1, 2u16),
+    let mut profile = bundle(role);
+    profile["keyword_config"] = json!("synthetic/odyssey/kw.cfg.json");
+    let word = |i| component("msww/posteriors", i, Some("mww/start_end"));
+    for (label, index, decay, accept, notify) in [
+        ("AMAZON", 5, 0.6, 0.576, Some(0.203)),
+        ("COMPUTER", 7, 0.6, 0.523, Some(0.12)),
+        ("ZIGGY", 14, 0.0, 0.845, Some(0.10)),
+        ("STOP", 2, 0.3, 0.573, None),
     ] {
-        head.io_table.extend_from_slice(
-            &IoEntry {
-                tensor_id: tid,
-                direction: dir,
-                rank: 2,
-                reserved: 0,
-                dims: [1, cols, 0, 0],
-            }
-            .to_le_bytes(),
-        );
+        profile["spotters"][label] = spotter(label, word(index), decay, accept, notify);
     }
-
-    let w_p = vec![0i8; ODYSSEY_MSWW_CLASSES * ODYSSEY_EMB_DIM];
-    let (wp_off, mp_off) = append_cpunk_gemm_weights(
-        &mut head,
-        &w_p,
-        ODYSSEY_MSWW_CLASSES,
-        ODYSSEY_EMB_DIM,
-        1e-4,
-        class_logits,
-    );
-    let w_se = vec![0i8; 2 * ODYSSEY_EMB_DIM];
-    let (wse_off, mse_off) =
-        append_cpunk_gemm_weights(&mut head, &w_se, 2, ODYSSEY_EMB_DIM, 1e-4, &[0.2, 0.8]);
-
-    head.ops.push(OpDesc {
-        opcode: OpCode::HybridGemmFused as u8,
-        quant_dtype: DType::I8 as u8,
-        src0: 0,
-        dst: 1,
-        m: 1,
-        k: ODYSSEY_EMB_DIM as u16,
-        n: ODYSSEY_MSWW_CLASSES as u16,
-        weight_off: wp_off,
-        meta_off: mp_off,
-        aux_off: NO_OFFSET,
-        ..OpDesc::default()
+    let mut hey = word(3);
+    hey["word-score-history-size"] = json!(100);
+    let mut disney = word(11);
+    disney["word-score-history-size"] = json!(1);
+    profile["spotters"]["HEY_DISNEY"] = json!({
+        "name": "HEY_DISNEY",
+        "classifier": {"type": "weighted-geometric-average-aggregator", "weights": [1.0, 1.0]},
+        "spotter": {
+            "lock-period": 100,
+            "classification-thresholds": {"accept-threshold": 0.35, "notify-threshold": 0.10},
+            "posterior-smoothers": [
+                {"type": "exponential-decay", "decay-rate": 0.0},
+                {"type": "exponential-decay", "decay-rate": 0.0}
+            ],
+            "word-component-array": [hey, disney]
+        }
     });
-    head.ops.push(OpDesc {
-        opcode: OpCode::ElementwiseAct as u8,
-        quant_dtype: DType::F32 as u8,
-        src0: 1,
-        dst: 1,
-        m: 1,
-        k: ODYSSEY_MSWW_CLASSES as u16,
-        n: ODYSSEY_MSWW_CLASSES as u16,
-        param0: ActKind::Softmax as u32,
-        ..OpDesc::default()
-    });
-    head.ops.push(OpDesc {
-        opcode: OpCode::HybridGemmFused as u8,
-        quant_dtype: DType::I8 as u8,
-        src0: 0,
-        dst: 2,
-        m: 1,
-        k: ODYSSEY_EMB_DIM as u16,
-        n: 2,
-        weight_off: wse_off,
-        meta_off: mse_off,
-        aux_off: NO_OFFSET,
-        ..OpDesc::default()
-    });
-
-    let head_bytes = head.build().expect("synthetic head must build");
-    (enc_bytes, head_bytes)
+    profile["state_machine"] =
+        state_machine(&["AMAZON", "COMPUTER", "HEY_DISNEY", "ZIGGY"], true, 175);
+    let mut head = Network::new("encoder_embeddings", &[1, ODYSSEY_EMB_DIM]);
+    head.project("msww/posteriors", class_logits, None, Some("Softmax"));
+    head.project("mww/start_end", &[0.2, 0.8], None, None);
+    (
+        enc.encode("synthetic_odyssey_encoder", ODYSSEY_FRAMES_PER_STEP, None),
+        head.encode(
+            "synthetic_odyssey_msww",
+            ODYSSEY_FRAMES_PER_STEP,
+            Some(profile.to_string()),
+        ),
+    )
 }
 
-/// Builds a valid synthetic 20-bin -> 12-class AED `ENE1` plan with configurable pre-sigmoid logits.
+/// Synthetic 20-bin -> 12-class AED model with configurable pre-sigmoid logits.
 pub fn build_synthetic_aed_plan(class_logits: &[f32; AED_NUM_CLASSES]) -> Vec<u8> {
-    let mut b = EneBuilder::new();
-    b.arch_target = ARCH_GENERIC;
-    b.peak_arena_bytes = 256;
-    b.max_batch_m = 1;
-    b.step_ms_x10 = 100;
-    b.metadata_json = Some(
-        r#"{"model_id":"synthetic_aed_qmlp","inputs":[{"name":"lfbe20","shape":[1,20]}],"outputs":[{"name":"aed_probs","shape":[1,12]}]}"#
-            .to_string(),
-    );
-    b.tensors.push(TensorDesc {
-        arena_offset: 0,
-        byte_len: (AED_NUM_BINS * 4) as u32,
-        dims: [1, AED_NUM_BINS as u16, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_INPUT,
-        reserved: 0,
-        id: 0,
-        name_hash: 1,
-        reserved2: 0,
-    });
-    b.tensors.push(TensorDesc {
-        arena_offset: 128,
-        byte_len: (AED_NUM_CLASSES * 4) as u32,
-        dims: [1, AED_NUM_CLASSES as u16, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_OUTPUT,
-        reserved: 0,
-        id: 1,
-        name_hash: 2,
-        reserved2: 0,
-    });
-    for (tid, dir, cols) in [
-        (0, 0, AED_NUM_BINS as u16),
-        (1, 1, AED_NUM_CLASSES as u16),
-    ] {
-        b.io_table.extend_from_slice(
-            &IoEntry {
-                tensor_id: tid,
-                direction: dir,
-                rank: 2,
-                reserved: 0,
-                dims: [1, cols, 0, 0],
-            }
-            .to_le_bytes(),
-        );
-    }
-    let w = vec![0i8; AED_NUM_CLASSES * AED_NUM_BINS];
-    let (w_off, m_off) = append_cpunk_gemm_weights(
-        &mut b,
-        &w,
-        AED_NUM_CLASSES,
-        AED_NUM_BINS,
-        1e-4,
-        class_logits,
-    );
-    b.ops.push(OpDesc {
-        opcode: OpCode::HybridGemmFused as u8,
-        quant_dtype: DType::I8 as u8,
-        src0: 0,
-        dst: 1,
-        m: 1,
-        k: AED_NUM_BINS as u16,
-        n: AED_NUM_CLASSES as u16,
-        weight_off: w_off,
-        meta_off: m_off,
-        aux_off: NO_OFFSET,
-        ..OpDesc::default()
-    });
-    b.ops.push(OpDesc {
-        opcode: OpCode::ElementwiseAct as u8,
-        quant_dtype: DType::F32 as u8,
-        src0: 1,
-        dst: 1,
-        m: 1,
-        k: AED_NUM_CLASSES as u16,
-        n: AED_NUM_CLASSES as u16,
-        param0: ActKind::Sigmoid as u32,
-        ..OpDesc::default()
-    });
-    b.build().expect("synthetic AED ENE1 plan must build")
+    let mut net = Network::new("lfbe20", &[1, AED_NUM_BINS]);
+    net.project("aed_probs", class_logits, None, Some("Sigmoid"));
+    net.encode("synthetic_aed_qmlp", 1, None)
 }
 
-/// Builds a synthetic 100-dim-embedding single-word + Stop head compatible with the encoder
-/// produced by [`build_synthetic_odyssey_plans`] (`100 -> [3, 2]` with `[bg, wake_label, STOP]`).
+/// Single-word + Stop head compatible with the encoder from [`build_synthetic_odyssey_plans`].
 pub fn build_synthetic_odyssey_single_word_head(
     wake_label: &str,
     role: StreamRole,
@@ -745,179 +400,31 @@ pub(crate) fn build_odyssey_head(
     class_logits: &[f32; 3],
     include_stop: bool,
 ) -> Vec<u8> {
-    let (stop_spotter, stop_rule) = if include_stop {
-        (r#",
-              "STOP": {
-                "name": "STOP",
-                "classifier": {"type": "exponential-decay", "decay-rate": 0.5},
-                "spotter": {
-                  "lock-period": 100,
-                  "classification-thresholds": {
-                    "accept-threshold": 0.50,
-                    "notify-threshold": 0.25
-                  },
-                  "word-component-array": [{
-                    "scorer-output-component": {"name": "output_ww_score"},
-                    "scorer-index": 2
-                  }]
-                }
-              }"#, r#", {"name": "STOP", "next": "sleep"}"#)
-    } else {
-        ("", "")
-    };
-    let wake_upper = wake_label.to_ascii_uppercase();
-    let in_bytes = (ODYSSEY_EMB_DIM * 4) as u32;
-    let out_ww_off = align_up(in_bytes as usize, 64) as u32;
-    let out_se_off = align_up(out_ww_off as usize + 16, 64) as u32;
-    let peak_arena = align_up(out_se_off as usize + 16, 64) as u32;
-
-    let meta = format!(
-        r#"{{
-          "model_id": "synthetic_odyssey_head_{wake_lower}",
-          "inputs": [{{"name": "encoder_embeddings", "shape": [1, 1, {emb}]}}],
-          "outputs": [
-            {{"name": "output_ww_score", "shape": [1, 3]}},
-            {{"name": "output_se", "shape": [1, 2]}}
-          ],
-          "spotter_bundle": {{
-            "schema_version": 1,
-            "bundle_sha256": "{SYNTHETIC_BUNDLE_SHA256}",
-            "role": "{role}",
-            "sample_rate": 16000,
-            "hop_ms": 10,
-            "spotters": {{
-              "{wake_upper}": {{
-                "name": "{wake_upper}",
-                "classifier": {{"type": "exponential-decay", "decay-rate": 0.5}},
-                "spotter": {{
-                  "lock-period": 100,
-                  "classification-thresholds": {{
-                    "accept-threshold": 0.80,
-                    "notify-threshold": 0.45
-                  }},
-                  "word-component-array": [{{
-                    "scorer-output-component": {{"name": "output_ww_score"}},
-                    "scorer-index": 1,
-                    "keyword-start-end-component": {{"name": "output_se"}},
-                    "keyword-start-scorer-index": 0,
-                    "keyword-end-scorer-index": 1
-                  }}]
-                }}
-              }}{stop_spotter}
-            }},
-            "state_machine": {{
-              "initial": "sleep",
-              "sleep": {{"rules": [{{"name": "{wake_upper}", "next": "awake"}}]}},
-              "awake": {{
-                "rules": [
-                  {{"name": "{wake_upper}", "next": "awake"}}{stop_rule}
-                ],
-                "timeout": {{"duration": 175, "next": "sleep"}}
-              }}
-            }}
-          }}
-        }}"#,
-        wake_lower = wake_upper.to_ascii_lowercase(),
-        emb = ODYSSEY_EMB_DIM,
-        role = role.as_str(),
+    let label = wake_label.to_ascii_uppercase();
+    let mut profile = bundle(role);
+    profile["spotters"][&label] = spotter(
+        &label,
+        component("output_ww_score", 1, Some("output_se")),
+        0.5,
+        0.8,
+        Some(0.45),
     );
-
-    let mut b = EneBuilder::new();
-    b.arch_target = ARCH_GENERIC;
-    b.peak_arena_bytes = peak_arena;
-    b.max_batch_m = 1;
-    b.step_ms_x10 = 800;
-    b.metadata_json = Some(meta);
-
-    b.tensors.push(TensorDesc {
-        arena_offset: 0,
-        byte_len: in_bytes,
-        dims: [1, ODYSSEY_EMB_DIM as u16, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_INPUT,
-        reserved: 0,
-        id: 0,
-        name_hash: 1,
-        reserved2: 0,
-    });
-    b.tensors.push(TensorDesc {
-        arena_offset: out_ww_off,
-        byte_len: 12,
-        dims: [1, 3, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_OUTPUT,
-        reserved: 0,
-        id: 1,
-        name_hash: 2,
-        reserved2: 0,
-    });
-    b.tensors.push(TensorDesc {
-        arena_offset: out_se_off,
-        byte_len: 8,
-        dims: [1, 2, 0, 0],
-        dtype: DType::F32 as u8,
-        flags: TENSOR_FLAG_OUTPUT,
-        reserved: 0,
-        id: 2,
-        name_hash: 3,
-        reserved2: 0,
-    });
-    for (tid, dir, cols) in [(0, 0, ODYSSEY_EMB_DIM as u16), (1, 1, 3u16), (2, 1, 2u16)] {
-        b.io_table.extend_from_slice(
-            &IoEntry {
-                tensor_id: tid,
-                direction: dir,
-                rank: 2,
-                reserved: 0,
-                dims: [1, cols, 0, 0],
-            }
-            .to_le_bytes(),
+    if include_stop {
+        profile["spotters"]["STOP"] = spotter(
+            "STOP",
+            component("output_ww_score", 2, None),
+            0.5,
+            0.5,
+            Some(0.25),
         );
     }
-    let w_cls = vec![0i8; 3 * ODYSSEY_EMB_DIM];
-    let (wc_off, mc_off) =
-        append_cpunk_gemm_weights(&mut b, &w_cls, 3, ODYSSEY_EMB_DIM, 1e-4, class_logits);
-    b.ops.push(OpDesc {
-        opcode: OpCode::HybridGemmFused as u8,
-        quant_dtype: DType::I8 as u8,
-        src0: 0,
-        dst: 1,
-        m: 1,
-        k: ODYSSEY_EMB_DIM as u16,
-        n: 3,
-        weight_off: wc_off,
-        meta_off: mc_off,
-        aux_off: NO_OFFSET,
-        ..OpDesc::default()
-    });
-    b.ops.push(OpDesc {
-        opcode: OpCode::ElementwiseAct as u8,
-        quant_dtype: DType::F32 as u8,
-        src0: 1,
-        dst: 1,
-        m: 1,
-        k: 3,
-        n: 3,
-        param0: ActKind::Softmax as u32,
-        ..OpDesc::default()
-    });
-    let w_se = vec![0i8; 2 * ODYSSEY_EMB_DIM];
-    let b_se = [10.0_f32, 2.0_f32];
-    let (ws_off, ms_off) =
-        append_cpunk_gemm_weights(&mut b, &w_se, 2, ODYSSEY_EMB_DIM, 1e-4, &b_se);
-    b.ops.push(OpDesc {
-        opcode: OpCode::HybridGemmFused as u8,
-        quant_dtype: DType::I8 as u8,
-        src0: 0,
-        dst: 2,
-        m: 1,
-        k: ODYSSEY_EMB_DIM as u16,
-        n: 2,
-        weight_off: ws_off,
-        meta_off: ms_off,
-        aux_off: NO_OFFSET,
-        ..OpDesc::default()
-    });
-    b.build()
-        .expect("synthetic Odyssey single-word head ENE1 plan must build")
+    profile["state_machine"] = state_machine(&[&label], include_stop, 175);
+    let mut head = Network::new("encoder_embeddings", &[1, ODYSSEY_EMB_DIM]);
+    head.project("output_ww_score", class_logits, None, Some("Softmax"));
+    head.project("output_se", &[10.0, 2.0], None, None);
+    head.encode(
+        &format!("synthetic_odyssey_head_{}", label.to_ascii_lowercase()),
+        ODYSSEY_FRAMES_PER_STEP,
+        Some(profile.to_string()),
+    )
 }

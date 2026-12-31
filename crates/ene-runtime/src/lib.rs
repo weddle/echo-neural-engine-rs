@@ -1,4 +1,4 @@
-//! Zero-dependency `ENE1` v1.0 runtime engine, Odyssey MSWW pipeline, and AED pipeline.
+//! Streaming inference, Odyssey MSWW pipeline, and AED pipeline.
 
 pub mod aed;
 pub mod aligned;
@@ -22,6 +22,10 @@ pub use aed::{
     AED_RESET_INTERVAL_MSEC_V1,
 };
 pub use aligned::{AlignedBuf, BUF_ALIGN};
+pub use ene_kernels::{
+    active_backend_name, active_backend_name_cstr, default_backend_instance, DefaultBackend,
+    ACTIVE_BACKEND_NAME,
+};
 pub use meta::JsonValue;
 pub use odyssey::{
     cosine_similarity_rescaled, cosine_similarity_rescaled_scaled, l2_normalize_f64, DvadConfig,
@@ -58,10 +62,6 @@ pub use stream::{
     UniversalStreamConfig, UniversalStreamSession, PAIRED_RENDER_BLOCK_SAMPLES,
     PAIRED_RENDER_SILENT_TAIL_BLOCKS,
 };
-pub use ene_kernels::{
-    active_backend_name, active_backend_name_cstr, default_backend_instance, DefaultBackend,
-    ACTIVE_BACKEND_NAME,
-};
 pub use synth::{
     build_synthetic_aed_plan, build_synthetic_odyssey_plans,
     build_synthetic_odyssey_single_word_head, build_synthetic_single_plan, SyntheticSingleSpec,
@@ -72,7 +72,7 @@ pub use synth::{
 mod tests {
     use super::*;
     use ene_format::{
-        pack_i8_nr4_k16, ActKind, DType, EneBuilder, IoEntry, OpCode, OpDesc, StateSlotDesc,
+        pack_i8_nr4_k16, ActKind, DType, IoEntry, OpCode, OpDesc, Plan, StateSlotDesc,
         StateSlotKind, TensorDesc, EPILOGUE_RELU, NO_INIT_BLOB, NO_OFFSET, TENSOR_FLAG_INPUT,
         TENSOR_FLAG_OUTPUT,
     };
@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn minimal_ene_session_executes_gemm_and_act_with_zero_errors() {
-        let mut b = EneBuilder::new();
+        let mut b = Plan::default();
         b.peak_arena_bytes = 256;
         b.state_bank_bytes = 64;
         b.max_batch_m = 1;
@@ -138,26 +138,20 @@ mod tests {
             name_hash: 2,
             reserved2: 0,
         });
-        b.io_table.extend_from_slice(
-            &IoEntry {
-                tensor_id: 0,
-                direction: 0,
-                rank: 2,
-                reserved: 0,
-                dims: [1, 16, 0, 0],
-            }
-            .to_le_bytes(),
-        );
-        b.io_table.extend_from_slice(
-            &IoEntry {
-                tensor_id: 1,
-                direction: 1,
-                rank: 2,
-                reserved: 0,
-                dims: [1, 4, 0, 0],
-            }
-            .to_le_bytes(),
-        );
+        b.io_table.push(IoEntry {
+            tensor_id: 0,
+            direction: 0,
+            rank: 2,
+            reserved: 0,
+            dims: [1, 16, 0, 0],
+        });
+        b.io_table.push(IoEntry {
+            tensor_id: 1,
+            direction: 1,
+            rank: 2,
+            reserved: 0,
+            dims: [1, 4, 0, 0],
+        });
         b.state_slots.push(StateSlotDesc {
             bank_offset: 0,
             byte_len: 64,
@@ -218,8 +212,7 @@ mod tests {
             ..OpDesc::default()
         });
 
-        let raw = b.build().expect("build tiny ENE1");
-        let mut sess = EneSession::new(raw, ScalarRefBackend).expect("create session");
+        let mut sess = EneSession::from_plan(b, ScalarRefBackend).expect("create session");
         assert_eq!((sess.arena_ptr() as usize) % 64, 0);
         assert_eq!((sess.state_bank_ptr() as usize) % 64, 0);
         assert_eq!(sess.input_len(0), 16);
@@ -237,7 +230,12 @@ mod tests {
     fn json_parser_handles_nested_structures() {
         let j = JsonValue::parse(r#"{"a":1,"b":[true,null,"hi\n"],"c":{"d":-2.5}}"#).unwrap();
         assert_eq!(j.get("a").and_then(JsonValue::as_usize), Some(1));
-        assert_eq!(j.get("c").and_then(|c| c.get("d")).and_then(JsonValue::as_f64), Some(-2.5));
+        assert_eq!(
+            j.get("c")
+                .and_then(|c| c.get("d"))
+                .and_then(JsonValue::as_f64),
+            Some(-2.5)
+        );
         assert_eq!(j.get("b").and_then(JsonValue::as_array).unwrap().len(), 3);
 
         let too_deep = "[".repeat(65) + &"]".repeat(65);
@@ -246,17 +244,16 @@ mod tests {
 
     #[test]
     fn session_rejects_bad_panel_geometry_and_partial_overlap() {
-        let mut bad_panel = EneBuilder::new();
+        let mut bad_panel = Plan::default();
         bad_panel.panel_nr = 8;
         bad_panel.panel_k_step = 16;
-        let raw = bad_panel.build().expect("valid power-of-two ENE1");
         assert!(matches!(
-            EneSession::new(raw, ScalarRefBackend),
+            EneSession::from_plan(bad_panel, ScalarRefBackend),
             Err(RuntimeError::InvalidPanelGeometry { actual_nr: 8, .. })
         ));
 
         // Partial overlap between src0 [0..32] and dst [16..48] must be rejected.
-        let mut overlap = EneBuilder::new();
+        let mut overlap = Plan::default();
         overlap.peak_arena_bytes = 256;
         overlap.tensors.push(TensorDesc {
             arena_offset: 0,
@@ -291,9 +288,8 @@ mod tests {
             param0: ActKind::Relu as u32,
             ..OpDesc::default()
         });
-        let raw_ov = overlap.build().expect("build overlap test ENE1");
         assert!(matches!(
-            EneSession::new(raw_ov, ScalarRefBackend),
+            EneSession::from_plan(overlap, ScalarRefBackend),
             Err(RuntimeError::OverlappingRange { op_index: 0, .. })
         ));
     }
@@ -307,8 +303,8 @@ mod tests {
         assert_eq!(checked_align_up(17, 3), None);
         assert_eq!(checked_align_up(17, 16), Some(32));
 
-        // 2. Crafted tiny ENE1 with huge op.n/op.k must return Err BEFORE allocating weights.
-        let mut crafted = EneBuilder::new();
+        // 2. Crafted tiny plan with huge op.n/op.k must return Err BEFORE allocating weights.
+        let mut crafted = Plan::default();
         crafted.peak_arena_bytes = 64;
         crafted.weight_blob = vec![0u8; 64];
         crafted.ops.push(OpDesc {
@@ -324,9 +320,8 @@ mod tests {
             aux_off: NO_OFFSET,
             ..OpDesc::default()
         });
-        let raw_crafted = crafted.build().expect("build crafted ENE1");
         assert!(matches!(
-            EneSession::new(raw_crafted, ScalarRefBackend),
+            EneSession::from_plan(crafted, ScalarRefBackend),
             Err(RuntimeError::InvalidOffset { .. } | RuntimeError::ArithmeticOverflow { .. })
         ));
 

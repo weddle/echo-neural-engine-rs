@@ -22,7 +22,7 @@
 <rect x="203" y="196" width="158" height="30" rx="4" fill="#dff5ee" stroke="#54ac96" stroke-width="1.3"/>
 <text x="282" y="217" font-size="15" font-weight="700" fill="#142e46">Row D</text>
 <path d="M200 230 v19 h-4 l4 6 4 -6 h-4" fill="#48667d" stroke="#48667d" stroke-width="1.6"/>
-<text x="200" y="280" font-size="18" font-weight="700" fill="#142e46">Packed ENE1 order</text>
+<text x="200" y="280" font-size="18" font-weight="700" fill="#142e46">In-memory order</text>
 <text x="200" y="302" font-size="15" font-weight="400" fill="#142e46">Each cell below holds 16 consecutive bytes</text>
 <text x="200" y="335" font-size="15" font-weight="700" fill="#28558c">Bytes 0–63  ·  Inputs 0–15</text>
 <rect x="18" y="345" width="88" height="30" rx="4" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.3"/>

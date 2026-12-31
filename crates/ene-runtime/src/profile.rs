@@ -19,7 +19,7 @@ pub const PROFILE_SCHEMA_VERSION: u64 = 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SpotterId(pub usize);
 
-/// Stream role bound to a compiled `.ene` plan.
+/// Stream role bound to a compiled model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StreamRole {
     /// Microphone input decoder (`pryon`).
@@ -399,7 +399,7 @@ pub struct StateMachineConfig {
     pub stop_spotters: Vec<SpotterId>,
 }
 
-/// Complete validated profile for a packed `.ene` model bundle.
+/// Complete validated profile for a packed model bundle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BundleProfile {
     pub schema_version: u64,

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Zero-dependency CLI runner, inspector, benchmark, and end-to-end pipeline driver for ENE1 v1.0 models."
+description = "CLI runner, inspector, benchmark, and end-to-end pipeline driver for ONNX and AED MLP models."
 
 [[bin]]
 name = "ene-cli"

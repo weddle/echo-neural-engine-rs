@@ -881,7 +881,7 @@ impl SpotterConfig {
         ]
     }
 
-    /// Loads spotter configs from an `odyssey_msww.ene` `MetadataJson` `spotter_bundle`,
+    /// Loads spotter configs from an Odyssey head’s `spotter_bundle`,
     /// falling back to [`Self::default_odyssey_five`] if absent.
     pub fn from_msww_metadata(meta: Option<&JsonValue>) -> Vec<Self> {
         let Some(spotters_obj) = meta
@@ -1182,7 +1182,7 @@ pub struct OdysseyPipeline<B: EneBackend> {
 }
 
 impl<B: EneBackend + Clone> OdysseyPipeline<B> {
-    /// Creates an Odyssey pipeline from `.ene` buffers for `encoder`, `msww`, and optional `dvad`/`sid`.
+    /// Creates an Odyssey pipeline from ONNX buffers for `encoder`, `msww`, and optional `dvad`/`sid`.
     pub fn new(
         encoder_ene: Vec<u8>,
         msww_ene: Vec<u8>,
@@ -1199,7 +1199,7 @@ impl<B: EneBackend + Clone> OdysseyPipeline<B> {
         )
     }
 
-    /// Creates an Odyssey pipeline from borrowed `.ene` byte slices (e.g. `mmap` or sequential reads).
+    /// Creates an Odyssey pipeline from borrowed ONNX byte slices (e.g. `mmap` or sequential reads).
     pub fn from_bytes(
         encoder_ene: &[u8],
         msww_ene: &[u8],
@@ -1220,7 +1220,7 @@ impl<B: EneBackend + Clone> OdysseyPipeline<B> {
         Self::from_sessions(encoder, msww, dvad, sid)
     }
 
-    /// Creates an Odyssey pipeline from pre-loaded [`EneSession`] instances so each raw `.ene`
+    /// Creates an Odyssey pipeline from pre-loaded [`EneSession`] instances so each raw ONNX
     /// file buffer can be dropped before loading the next model (halving peak load `VmHWM`).
     pub fn from_sessions(
         encoder: EneSession<B>,

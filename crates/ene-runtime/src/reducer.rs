@@ -1103,7 +1103,7 @@ impl<B: EneBackend> SpotterEngine<B> {
     }
 
     /// Creates a two-stage (encoder + head) streaming engine bound to `selected_wake_label`.
-    /// Derives `step_hops` and `emb_dim` directly from the validated `.ene` plans.
+    /// Derives `step_hops` and `emb_dim` directly from the validated ONNX models.
     pub fn from_odyssey_sessions(
         encoder: EneSession<B>,
         head: EneSession<B>,
@@ -1220,7 +1220,7 @@ impl<B: EneBackend> SpotterEngine<B> {
         })
     }
 
-    /// Creates a two-stage streaming engine directly from in-memory `.ene` plan slices.
+    /// Creates a two-stage streaming engine directly from in-memory ONNX byte slices.
     pub fn from_odyssey_bytes(
         encoder_bytes: &[u8],
         head_bytes: &[u8],
@@ -1240,7 +1240,7 @@ impl<B: EneBackend> SpotterEngine<B> {
         )
     }
 
-    /// Creates a shared-encoder multi-head streaming engine directly from in-memory `.ene` slices.
+    /// Creates a shared-encoder multi-head streaming engine directly from in-memory ONNX slices.
     pub fn from_odyssey_multi_head_bytes(
         encoder_bytes: &[u8],
         head_bytes_list: &[&[u8]],
@@ -1387,7 +1387,7 @@ impl<B: EneBackend> SpotterEngine<B> {
         })
     }
 
-    /// Creates a single-stage streaming engine directly from an in-memory `.ene` plan slice.
+    /// Creates a single-stage streaming engine directly from an in-memory ONNX byte slice.
     pub fn from_single_bytes(
         model_bytes: &[u8],
         backend: B,

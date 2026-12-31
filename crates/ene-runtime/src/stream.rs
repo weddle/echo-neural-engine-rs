@@ -10,7 +10,7 @@
 //! - Typed zero-allocation [`DetectionEvent`] emission
 //!
 //! Zero board names appear anywhere in this module; all behavior is parameterized by
-//! validated `.ene` plans and [`UniversalStreamConfig`].
+//! validated ONNX models and [`UniversalStreamConfig`].
 
 use ene_frontend::{SharedAudioFrontEnd, AED_NUM_BINS, FRAME_LEN, FRAME_SHIFT};
 use ene_kernels::EneBackend;
@@ -324,7 +324,7 @@ impl<B: EneBackend> UniversalStreamSession<B> {
         }
     }
 
-    /// Constructs a unified streaming session from an in-memory single-stage `.ene` plan slice.
+    /// Constructs a unified streaming session from an in-memory single-stage ONNX byte slice.
     pub fn from_single_bytes(
         model_bytes: &[u8],
         backend: B,
@@ -340,7 +340,7 @@ impl<B: EneBackend> UniversalStreamSession<B> {
         Ok(Self::new(mic, config))
     }
 
-    /// Constructs a unified streaming session from in-memory two-stage (encoder + head) `.ene` plan slices.
+    /// Constructs a unified streaming session from in-memory two-stage (encoder + head) ONNX byte slices.
     pub fn from_odyssey_bytes(
         encoder_bytes: &[u8],
         head_bytes: &[u8],
@@ -426,7 +426,7 @@ impl<B: EneBackend> UniversalStreamSession<B> {
         self.mic.encoder_step_count()
     }
 
-    /// Attaches an independent single-stage playback-reference decoder from in-memory `.ene` bytes.
+    /// Attaches an independent single-stage playback-reference decoder from in-memory ONNX bytes.
     ///
     /// Automatically marks playback reference status as [`PlaybackReferenceStatus::Qualified`]
     /// if the plan declares `role == "playback"`, or [`PlaybackReferenceStatus::ApproximateModel`]
@@ -442,7 +442,7 @@ impl<B: EneBackend> UniversalStreamSession<B> {
         Ok(())
     }
 
-    /// Attaches an independent two-stage playback-reference decoder from in-memory `.ene` bytes.
+    /// Attaches an independent two-stage playback-reference decoder from in-memory ONNX bytes.
     pub fn attach_playback_odyssey_bytes(
         &mut self,
         encoder_bytes: &[u8],
@@ -479,7 +479,7 @@ impl<B: EneBackend> UniversalStreamSession<B> {
         self.playback_ref = Some(pb);
     }
 
-    /// Attaches an optional 12-class AED model from in-memory `.ene` bytes.
+    /// Attaches an optional 12-class AED model from in-memory `.q.mlp` bytes.
     /// Does NOT automatically enable AED unless `aed_enabled` was explicitly set.
     pub fn attach_aed_bytes(
         &mut self,
@@ -1915,7 +1915,7 @@ impl<B: EneBackend> PairedRenderFilter<B> {
         }
     }
 
-    /// Creates an independent single-stage [`PairedRenderFilter`] directly from in-memory `.ene` bytes.
+    /// Creates an independent single-stage [`PairedRenderFilter`] directly from in-memory ONNX bytes.
     pub fn from_single_bytes(
         model_bytes: &[u8],
         backend: B,
@@ -1929,7 +1929,7 @@ impl<B: EneBackend> PairedRenderFilter<B> {
     }
 
     /// Creates an independent two-stage Odyssey (encoder + head) [`PairedRenderFilter`] directly
-    /// from in-memory `.ene` bytes with completely separate recurrent state from the mic path.
+    /// from in-memory ONNX bytes with completely separate recurrent state from the mic path.
     pub fn from_odyssey_bytes(
         encoder_bytes: &[u8],
         head_bytes: &[u8],

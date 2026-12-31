@@ -122,7 +122,13 @@ pub struct AedFrameSummary {
 /// Stock 12-class names, thresholds, and energy gates matching `AED.json`.
 pub fn default_aed_classes() -> Vec<AedClassInfo> {
     const DEFAULTS: &[(usize, &str, f32, f32, f32)] = &[
-        (0, "humanPresence", 0.79, 0.6, AED_ENERGY_THRESHOLD_HUMAN_PRESENCE),
+        (
+            0,
+            "humanPresence",
+            0.79,
+            0.6,
+            AED_ENERGY_THRESHOLD_HUMAN_PRESENCE,
+        ),
         (1, "smokeAlarm", 0.825, 0.4, AED_ENERGY_THRESHOLD_DEFAULT),
         (2, "glassBreak", 0.80, 0.4, AED_ENERGY_THRESHOLD_DEFAULT),
         (3, "dogBark", 0.991, 0.88, AED_ENERGY_THRESHOLD_DEFAULT),
@@ -130,9 +136,21 @@ pub fn default_aed_classes() -> Vec<AedClassInfo> {
         (5, "snore", 0.964, 0.8, AED_ENERGY_THRESHOLD_DEFAULT),
         (6, "cough", 0.982, 0.8, AED_ENERGY_THRESHOLD_DEFAULT),
         (7, "waterSounds", 0.901, 0.85, AED_ENERGY_THRESHOLD_DEFAULT),
-        (8, "beepingAppliance", 0.953, 0.75, AED_ENERGY_THRESHOLD_DEFAULT),
+        (
+            8,
+            "beepingAppliance",
+            0.953,
+            0.75,
+            AED_ENERGY_THRESHOLD_DEFAULT,
+        ),
         (9, "smokeSiren", 0.825, 0.4, AED_ENERGY_THRESHOLD_DEFAULT),
-        (10, "carbonMonoxideSiren", 0.825, 0.4, AED_ENERGY_THRESHOLD_DEFAULT),
+        (
+            10,
+            "carbonMonoxideSiren",
+            0.825,
+            0.4,
+            AED_ENERGY_THRESHOLD_DEFAULT,
+        ),
         (11, "runningWater", 0.982, 0.8, AED_ENERGY_THRESHOLD_DEFAULT),
     ];
     DEFAULTS
@@ -220,7 +238,10 @@ pub fn causal_moving_median(scores: &[f32], k: usize) -> Vec<f32> {
     if k <= 1 {
         return scores.to_vec();
     }
-    assert!(k <= scores.len(), "causal_moving_median requires k <= scores.len()");
+    assert!(
+        k <= scores.len(),
+        "causal_moving_median requires k <= scores.len()"
+    );
     let mut out = vec![0.0_f32; scores.len()];
     let mut buf = vec![0.0_f32; k];
     for i in 0..scores.len() {
@@ -557,7 +578,7 @@ impl AedCmnSilenceGuard {
     }
 }
 
-/// Streaming AED pipeline wrapping `aed_qmlp.ene` with `CmnState<20>`, branch-major batch
+/// Streaming AED pipeline wrapping a DNNRT `.q.mlp` with `CmnState<20>`, branch-major batch
 /// execution (`batch_size > 1`), signed `int16` energy gating, `9980 ms` single-emission
 /// reset-interval tracking, optional per-class cooldowns, optional interval-end-only emission,
 /// and optional cold-start digital-silence CMN guard (all zero-alloc on the hot path).
@@ -594,17 +615,22 @@ pub struct AedPipeline<B: EneBackend> {
 }
 
 impl<B: EneBackend> AedPipeline<B> {
-    /// Creates an `AedPipeline` from `aed_qmlp.ene` bytes with `batch_size` (`1` or `6`).
-    pub fn new(ene_bytes: Vec<u8>, backend: B, batch_size: usize) -> Result<Self, RuntimeError> {
-        Self::from_bytes(&ene_bytes, backend, batch_size)
+    /// Creates an `AedPipeline` from original DNNRT `.q.mlp` bytes.
+    pub fn new(model: Vec<u8>, backend: B, batch_size: usize) -> Result<Self, RuntimeError> {
+        Self::from_bytes(&model, backend, batch_size)
     }
 
-    /// Creates an `AedPipeline` from a borrowed `aed_qmlp.ene` slice (e.g. `mmap` or short-lived read).
-    pub fn from_bytes(ene_bytes: &[u8], backend: B, batch_size: usize) -> Result<Self, RuntimeError> {
+    /// Loads a borrowed DNNRT model with the stock 12-class detector defaults.
+    pub fn from_bytes(model: &[u8], backend: B, batch_size: usize) -> Result<Self, RuntimeError> {
         if batch_size == 0 {
-            return Err(RuntimeError::Pipeline("AED batch_size must be >= 1".to_string()));
+            return Err(RuntimeError::Pipeline(
+                "AED batch_size must be >= 1".to_string(),
+            ));
         }
-        let session = EneSession::from_bytes(ene_bytes, backend)?;
+        Self::from_session(EneSession::from_bytes(model, backend)?, batch_size)
+    }
+
+    fn from_session(session: EneSession<B>, batch_size: usize) -> Result<Self, RuntimeError> {
         if session.input_count() < 1 || session.output_count() < 1 {
             return Err(RuntimeError::Pipeline(
                 "aed_qmlp must have >= 1 input and >= 1 output".to_string(),
@@ -942,8 +968,7 @@ impl<B: EneBackend> AedPipeline<B> {
         if cd == 0 {
             return false;
         }
-        self.last_emitted_frame[class_idx]
-            .is_some_and(|prev| frame_idx.saturating_sub(prev) < cd)
+        self.last_emitted_frame[class_idx].is_some_and(|prev| frame_idx.saturating_sub(prev) < cd)
     }
 
     /// Zero-allocation hot-path equivalent of [`push_lfbe20`](Self::push_lfbe20).
@@ -1203,256 +1228,123 @@ fn load_classes_from_metadata(meta: Option<&JsonValue>) -> Vec<AedClassInfo> {
 mod tests {
     use super::*;
     use ene_format::{
-        align_up, pack_i8_nr4_k16, ActKind, DType, EneBuilder, IoEntry, OpCode, OpDesc,
-        StateSlotDesc, StateSlotKind, TensorDesc, EPILOGUE_DNNRT_QMAT, EPILOGUE_GATE_GIFO,
-        NO_INIT_BLOB, NO_OFFSET, NO_STATE, TENSOR_FLAG_INPUT, TENSOR_FLAG_OUTPUT,
-        TENSOR_FLAG_SCRATCH,
+        ActKind, DType, IoEntry, OpCode, OpDesc, Plan, TensorDesc, NO_OFFSET, NO_STATE,
+        TENSOR_FLAG_INPUT, TENSOR_FLAG_OUTPUT,
     };
     use ene_kernels::ScalarRefBackend;
 
-    fn append_dnnrt_lstm_weights(
-        b: &mut EneBuilder,
-        w: &[i8],
-        rows: usize,
-        cols: usize,
-        bias: Option<&[f32]>,
-    ) -> (u64, u64) {
-        let n_pad = align_up(rows, 4);
-        let packed = pack_i8_nr4_k16(w, rows, cols);
-        let w_off = b.weight_blob.len() as u64;
-        for v in packed {
-            b.weight_blob.push(v as u8);
+    // Native DNNRT v1 records. Keep the component order different from the graph
+    // and poison row padding so neither can silently determine inference results.
+    fn synthetic_qmlp(padding: u8) -> Vec<u8> {
+        fn dim(out: &mut Vec<u8>, n: i32) {
+            out.push(4);
+            out.extend(n.to_le_bytes());
         }
-        let m_off = b.weight_blob.len() as u64;
-        let k_pad = align_up(cols, 16);
-        let _ = k_pad;
-        for r in 0..n_pad {
-            let v = if r < rows { 0.01_f32 } else { 0.0 };
-            b.weight_blob.extend_from_slice(&v.to_le_bytes());
+
+        fn floats(out: &mut Vec<u8>, rows: i32, cols: Option<i32>, value: impl Fn(i32) -> f32) {
+            out.extend(if cols.is_some() { b"FM " } else { b"FV " });
+            dim(out, rows);
+            if let Some(k) = cols {
+                dim(out, k);
+            }
+            for i in 0..rows * cols.unwrap_or(1) {
+                out.extend(value(i).to_le_bytes());
+            }
         }
-        for r in 0..n_pad {
-            let v = if r < rows { 0.0_f32 } else { 0.0 };
-            b.weight_blob.extend_from_slice(&v.to_le_bytes());
+
+        let mut out = b"\0B<dnnversion> ".to_vec();
+        dim(&mut out, 1);
+        out.extend(b"<graph> [ left : stem ; right : stem ; a : left ; b : right ; select : a b ; probs : select ; ] ");
+        for (name, k, seed) in [("stem", 20, 1), ("right", 16, 8), ("left", 16, 3)] {
+            out.extend(format!("<component> {name} <dynamic_quant_int_8_lstm> ").as_bytes());
+            for d in [16, k, 16, 1] {
+                dim(&mut out, d);
+            }
+            for (cols, s) in [(k, seed), (16, seed + 1)] {
+                out.extend(b"v1 ");
+                for scale in [0.01, 0.0, 0.005] {
+                    floats(&mut out, 64, None, |_| scale);
+                }
+                for size in [64, cols, 32] {
+                    out.push(0xf8);
+                    out.extend(i64::from(size).to_le_bytes());
+                }
+                for row in 0..64 {
+                    for col in 0..cols {
+                        out.push((((row * cols + col) * 13 + s * 7) % 41 - 20) as u8);
+                    }
+                    out.resize(out.len() + (32 - cols) as usize, padding);
+                }
+                floats(&mut out, 64, None, |i| {
+                    if s != seed {
+                        0.0
+                    } else if name == "stem" {
+                        (i as f32 - 32.0) * 0.01
+                    } else {
+                        (i as f32 - 20.0) * 0.015
+                    }
+                });
+            }
+            floats(&mut out, 3, Some(16), |_| 0.0);
         }
-        for r in 0..n_pad {
-            let v = if r < rows { 0.005_f32 } else { 0.0 };
-            b.weight_blob.extend_from_slice(&v.to_le_bytes());
+        for (name, br, bias) in [("a", 0.0, 0.25), ("b", 1.0, -0.35)] {
+            out.extend(format!("<component> {name} <affinetransform> ").as_bytes());
+            dim(&mut out, 1);
+            dim(&mut out, 16);
+            floats(&mut out, 1, Some(16), |i| ((i as f32 + br) * 0.1).sin());
+            floats(&mut out, 1, None, |_| bias);
         }
-        for r in 0..n_pad {
-            let sum: i32 = if r < rows {
-                w[r * cols..(r + 1) * cols].iter().map(|&x| x as i32).sum()
+        out.extend(b"<component> select <affinetransform> ");
+        dim(&mut out, 12);
+        dim(&mut out, 2);
+        floats(&mut out, 12, Some(2), |i| {
+            if i % 2 == (i / 2) % 2 {
+                1.0
             } else {
-                0
-            };
-            b.weight_blob.extend_from_slice(&sum.to_le_bytes());
-        }
-        for r in 0..n_pad {
-            let bv = match bias {
-                Some(bs) if r < rows => bs[r],
-                _ => 0.0_f32,
-            };
-            b.weight_blob.extend_from_slice(&bv.to_le_bytes());
-        }
-        (w_off, m_off)
+                0.0
+            }
+        });
+        floats(&mut out, 12, None, |_| 0.0);
+        out.extend(b"<component> probs <sigmoid> ");
+        dim(&mut out, 12);
+        dim(&mut out, 12);
+        out
     }
 
-    fn build_synthetic_aed_branch_major_ene() -> Vec<u8> {
-        let mut b = EneBuilder::new();
-        b.max_batch_m = 6;
-        b.peak_arena_bytes = 2048;
-        b.state_bank_bytes = 2048;
-
-        // Tensors:
-        // 0: input [1, 20] @ 512 (80 B)
-        // 1: gates_scratch [1, 64] @ 0 (256 B)
-        // 2: h0 [1, 16] @ 640 (64 B)
-        // 3: aff_cat [1, 2] @ 704 (8 B)
-        // 4: h_b0 [1, 16] @ 512 (64 B)
-        // 5: h_b1 [1, 16] @ 512 (64 B)
-        // 6: sel_out [1, 12] @ 0 (48 B)
-        // 7: output [1, 12] @ 64 (48 B)
-        let defs = [
-            (512, 80, [1, 20, 0, 0], TENSOR_FLAG_INPUT, 0),
-            (0, 256, [1, 64, 0, 0], TENSOR_FLAG_SCRATCH, 1),
-            (640, 64, [1, 16, 0, 0], 0, 2),
-            (704, 8, [1, 2, 0, 0], 0, 3),
-            (512, 64, [1, 16, 0, 0], 0, 4),
-            (512, 64, [1, 16, 0, 0], 0, 5),
-            (0, 48, [1, 12, 0, 0], 0, 6),
-            (64, 48, [1, 12, 0, 0], TENSOR_FLAG_OUTPUT, 7),
-        ];
-        for (off, len, dims, flags, id) in defs {
-            b.tensors.push(TensorDesc {
-                arena_offset: off,
-                byte_len: len,
-                dims,
-                dtype: DType::F32 as u8,
-                flags,
-                reserved: 0,
-                id,
-                name_hash: id + 1,
-                reserved2: 0,
-            });
-        }
-        b.io_table.extend_from_slice(
-            &IoEntry {
-                tensor_id: 0,
-                direction: 0,
-                rank: 3,
-                reserved: 0,
-                dims: [1, 1, 20, 0],
-            }
-            .to_le_bytes(),
-        );
-        b.io_table.extend_from_slice(
-            &IoEntry {
-                tensor_id: 7,
-                direction: 1,
-                rank: 3,
-                reserved: 0,
-                dims: [1, 1, 12, 0],
-            }
-            .to_le_bytes(),
-        );
-
-        for idx in 0..6u32 {
-            let pair = if idx % 2 == 0 { idx + 1 } else { idx - 1 };
-            b.state_slots.push(StateSlotDesc {
-                bank_offset: idx * 64,
-                byte_len: 64,
-                init_blob_offset: NO_INIT_BLOB,
-                rows: 1,
-                cols: 16,
-                dtype: DType::F32 as u8,
-                kind: if idx % 2 == 0 {
-                    StateSlotKind::LstmH as u8
-                } else {
-                    StateSlotKind::LstmC as u8
-                },
-                reserved: 0,
-                pair_id: pair,
-                name_hash: idx + 10,
-                reserved2: 0,
-            });
+    #[test]
+    fn qmlp_preserves_dense_output_bias_and_shared_classes() {
+        let mut model = synthetic_qmlp(0);
+        let mut shared = EneSession::from_bytes(&model, ScalarRefBackend).unwrap();
+        let frame = [0.5; AED_NUM_BINS];
+        shared.step(&[&frame]).unwrap();
+        let probs = shared.output(0);
+        assert_ne!(probs[0], probs[1]);
+        for i in 2..AED_NUM_CLASSES {
+            assert_eq!(probs[i], probs[i % 2]);
         }
 
-        let make_w = |rows: usize, cols: usize, seed: i32| -> Vec<i8> {
-            (0..rows * cols)
-                .map(|i| (((i as i32 * 13 + seed * 7) % 41) - 20) as i8)
-                .collect()
-        };
-
-        // Stem Hlstm0: k=20, h=16, n=64
-        let wx0 = make_w(64, 20, 1);
-        let wr0 = make_w(64, 16, 2);
-        let b0: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 0.01).collect();
-        let (wx0_w, wx0_m) = append_dnnrt_lstm_weights(&mut b, &wx0, 64, 20, Some(&b0));
-        let (wr0_w, wr0_m) = append_dnnrt_lstm_weights(&mut b, &wr0, 64, 16, None);
-        let aux0 = b.aux_f32_blob.len() as u64;
-        b.aux_f32_blob.extend_from_slice(&wr0_w.to_le_bytes());
-        b.aux_f32_blob.extend_from_slice(&wr0_m.to_le_bytes());
-        b.ops.push(OpDesc {
-            opcode: OpCode::LstmStepFused as u8,
-            epilogue_flags: EPILOGUE_GATE_GIFO | EPILOGUE_DNNRT_QMAT,
-            quant_dtype: DType::I8 as u8,
-            src0: 0,
-            dst: 2,
-            state_slot: 0,
-            m: 1,
-            k: 20,
-            n: 64,
-            weight_off: wx0_w,
-            meta_off: wx0_m,
-            aux_off: aux0,
-            param0: 16,
-            param1: 1,
-            ..OpDesc::default()
-        });
-
-        // 2 independent branches: (Hlstm_i -> Affine_i)
-        for br in 0..2usize {
-            let wx = make_w(64, 16, (br * 5 + 3) as i32);
-            let wr = make_w(64, 16, (br * 5 + 4) as i32);
-            let bias: Vec<f32> = (0..64).map(|i| (i as f32 - 20.0) * 0.015).collect();
-            let (wx_w, wx_m) = append_dnnrt_lstm_weights(&mut b, &wx, 64, 16, Some(&bias));
-            let (wr_w, wr_m) = append_dnnrt_lstm_weights(&mut b, &wr, 64, 16, None);
-            let aux = b.aux_f32_blob.len() as u64;
-            b.aux_f32_blob.extend_from_slice(&wr_w.to_le_bytes());
-            b.aux_f32_blob.extend_from_slice(&wr_m.to_le_bytes());
-            b.ops.push(OpDesc {
-                opcode: OpCode::LstmStepFused as u8,
-                epilogue_flags: EPILOGUE_GATE_GIFO | EPILOGUE_DNNRT_QMAT,
-                quant_dtype: DType::I8 as u8,
-                src0: 2,
-                dst: (4 + br) as u16,
-                state_slot: (2 + 2 * br) as u16,
-                m: 1,
-                k: 16,
-                n: 64,
-                weight_off: wx_w,
-                meta_off: wx_m,
-                aux_off: aux,
-                param0: 16,
-                param1: 1,
-                ..OpDesc::default()
-            });
-
-            let aff_off = b.aux_f32_blob.len() as u64;
-            for j in 0..16 {
-                let wv = ((j as f32 + br as f32) * 0.1).sin();
-                b.aux_f32_blob.extend_from_slice(&wv.to_le_bytes());
-            }
-            let bv = if br == 0 { 0.25_f32 } else { -0.35_f32 };
-            b.aux_f32_blob.extend_from_slice(&bv.to_le_bytes());
-            b.ops.push(OpDesc {
-                opcode: OpCode::AffineF32 as u8,
-                quant_dtype: DType::F32 as u8,
-                src0: (4 + br) as u16,
-                dst: 3,
-                state_slot: NO_STATE,
-                m: 1,
-                k: 16,
-                n: 1,
-                aux_off: aff_off,
-                param0: br as u32,
-                ..OpDesc::default()
-            });
+        // The last FV before the sigmoid is the output transform's bias.
+        let offset = model.windows(3).rposition(|w| w == b"FV ").unwrap() + 8;
+        model[offset..offset + 4].copy_from_slice(&2_f32.to_le_bytes());
+        let mut dense = EneSession::new(model, ScalarRefBackend).unwrap();
+        dense.step(&[&frame]).unwrap();
+        assert!(dense.output(0)[0] > probs[0]);
+        assert_eq!(&dense.output(0)[1..], &probs[1..]);
+    }
+    #[test]
+    fn qmlp_rejects_truncated_or_invalid_strided_weights() {
+        let mut bytes = synthetic_qmlp(0x80);
+        let matrix = bytes
+            .windows(9)
+            .position(|w| w == b"\xf8\x40\0\0\0\0\0\0\0")
+            .unwrap();
+        for end in [matrix + 15, matrix + 27 + 8, bytes.len() - 1] {
+            assert!(ene_format::load(&bytes[..end]).is_err());
         }
-
-        // SelectorAlias [2] -> [12]
-        let sel_off = b.aux_f32_blob.len() as u64;
-        for c in 0..12u32 {
-            b.aux_f32_blob.extend_from_slice(&(c % 2).to_le_bytes());
-        }
-        b.ops.push(OpDesc {
-            opcode: OpCode::SelectorAlias as u8,
-            quant_dtype: DType::F32 as u8,
-            src0: 3,
-            dst: 6,
-            state_slot: NO_STATE,
-            m: 1,
-            k: 2,
-            n: 12,
-            aux_off: sel_off,
-            ..OpDesc::default()
-        });
-
-        // Sigmoid [12] -> [12]
-        b.ops.push(OpDesc {
-            opcode: OpCode::ElementwiseAct as u8,
-            quant_dtype: DType::F32 as u8,
-            src0: 6,
-            dst: 7,
-            state_slot: NO_STATE,
-            m: 1,
-            k: 12,
-            n: 12,
-            param0: ActKind::Sigmoid as u32,
-            aux_off: NO_OFFSET,
-            ..OpDesc::default()
-        });
-
-        b.build().expect("build synthetic AED ENE1")
+        bytes[matrix + 19..matrix + 27].copy_from_slice(&19_i64.to_le_bytes());
+        assert!(ene_format::load(&bytes).is_err());
+        bytes[matrix + 19..matrix + 27].copy_from_slice(&i64::MAX.to_le_bytes());
+        assert!(ene_format::load(&bytes).is_err());
     }
 
     #[test]
@@ -1522,8 +1414,8 @@ mod tests {
             }
         );
 
-        let ene = build_synthetic_aed_branch_major_ene();
-        let mut pipe = AedPipeline::new(ene, ScalarRefBackend, 1).expect("pipe");
+        let mut pipe = AedPipeline::new(synthetic_qmlp(0x80), ScalarRefBackend, 1).expect("pipe");
+        pipe.set_skip_frame_count(0);
         // Lower class 0 threshold so synthetic output always crosses it; verify single emission
         // per 998-frame reset interval and energy gate behavior.
         pipe.classes[0].threshold = 0.0;
@@ -1657,14 +1549,17 @@ mod tests {
         feed(&mut clap, &mut emitted, 2, 4, 0.0, true); // finalized at 2 with end_frame=1
         feed(&mut clap, &mut emitted, 5, 5, 0.95, true); // 5 - 1 = 4 < 5 -> ignored!
         feed(&mut clap, &mut emitted, 6, 80, 0.0, true);
-        assert!(emitted.is_empty(), "cooled-out second pulse must leave accept_count=1");
+        assert!(
+            emitted.is_empty(),
+            "cooled-out second pulse must leave accept_count=1"
+        );
     }
 
     #[test]
     fn aed_pipeline_branch_major_matches_sequential_bit_exact() {
-        let ene = build_synthetic_aed_branch_major_ene();
-        let mut sess_seq = EneSession::from_bytes(&ene, ScalarRefBackend).unwrap();
-        let mut sess_bm = EneSession::from_bytes(&ene, ScalarRefBackend).unwrap();
+        let model = synthetic_qmlp(0x80);
+        let mut sess_seq = EneSession::new(synthetic_qmlp(0), ScalarRefBackend).unwrap();
+        let mut sess_bm = EneSession::from_bytes(&model, ScalarRefBackend).unwrap();
         assert!(sess_bm.is_branch_major());
 
         let batch_t = 12usize; // exercises 2 full B=6 branch-major chunks
@@ -1696,8 +1591,10 @@ mod tests {
         }
 
         // Also verify AedPipeline(batch_size=6) matches AedPipeline(batch_size=1) bit-exact.
-        let mut p1 = AedPipeline::from_bytes(&ene, ScalarRefBackend, 1).unwrap();
-        let mut p6 = AedPipeline::from_bytes(&ene, ScalarRefBackend, 6).unwrap();
+        let mut p1 = AedPipeline::from_bytes(&model, ScalarRefBackend, 1).unwrap();
+        let mut p6 = AedPipeline::from_bytes(&model, ScalarRefBackend, 6).unwrap();
+        p1.set_skip_frame_count(0);
+        p6.set_skip_frame_count(0);
         assert!(p6.is_branch_major());
         for t in 0..6 {
             let mut f = [0.0_f32; AED_NUM_BINS];
@@ -1717,137 +1614,49 @@ mod tests {
 
     #[test]
     fn branch_major_detection_rejects_overlap_uncovered_and_huge_batch() {
-        let build_variant = |max_batch_m: u16, overlap_state: bool, aff1_col: u32, sel_idx_1: u32| -> Vec<u8> {
-            let mut b = EneBuilder::new();
-            b.max_batch_m = max_batch_m;
-            b.peak_arena_bytes = 2048;
-            b.state_bank_bytes = 2048;
-            let defs = [
-                (512, 80, [1, 20, 0, 0], TENSOR_FLAG_INPUT, 0),
-                (0, 256, [1, 64, 0, 0], TENSOR_FLAG_SCRATCH, 1),
-                (640, 64, [1, 16, 0, 0], 0, 2),
-                (704, 12, [1, 3, 0, 0], 0, 3), // 3-col cat buffer
-                (512, 64, [1, 16, 0, 0], 0, 4),
-                (512, 64, [1, 16, 0, 0], 0, 5),
-                (0, 48, [1, 12, 0, 0], 0, 6),
-                (64, 48, [1, 12, 0, 0], TENSOR_FLAG_OUTPUT, 7),
-            ];
-            for (off, len, dims, flags, id) in defs {
-                b.tensors.push(TensorDesc {
-                    arena_offset: off,
-                    byte_len: len,
-                    dims,
-                    dtype: DType::F32 as u8,
-                    flags,
-                    reserved: 0,
-                    id,
-                    name_hash: id + 1,
-                    reserved2: 0,
-                });
+        let model = synthetic_qmlp(0);
+        let is_branch_major = |max_batch_m, overlap_state: bool, aff1_col, sel_idx_1: u32| {
+            let mut plan = ene_format::load(&model).unwrap();
+            plan.max_batch_m = max_batch_m;
+            if overlap_state {
+                plan.state_slots[4].bank_offset = plan.state_slots[2].bank_offset;
             }
-            b.io_table.extend_from_slice(&IoEntry { tensor_id: 0, direction: 0, rank: 3, reserved: 0, dims: [1, 1, 20, 0] }.to_le_bytes());
-            b.io_table.extend_from_slice(&IoEntry { tensor_id: 7, direction: 1, rank: 3, reserved: 0, dims: [1, 1, 12, 0] }.to_le_bytes());
-            for idx in 0..6u32 {
-                let pair = if idx % 2 == 0 { idx + 1 } else { idx - 1 };
-                let bank_offset = if overlap_state && idx == 4 { 2 * 64 } else { idx * 64 };
-                b.state_slots.push(StateSlotDesc {
-                    bank_offset,
-                    byte_len: 64,
-                    init_blob_offset: NO_INIT_BLOB,
-                    rows: 1,
-                    cols: 16,
-                    dtype: DType::F32 as u8,
-                    kind: if idx % 2 == 0 { StateSlotKind::LstmH as u8 } else { StateSlotKind::LstmC as u8 },
-                    reserved: 0,
-                    pair_id: pair,
-                    name_hash: idx + 10,
-                    reserved2: 0,
-                });
+            // Give the selector a third, in-bounds but unwritten column.
+            plan.ops[4].param0 = aff1_col;
+            let selector = &mut plan.ops[5];
+            selector.k = 3;
+            let cat = &mut plan.tensors[selector.src0 as usize];
+            cat.dims[1] = 3;
+            cat.byte_len = 12;
+            let start = selector.aux_off as usize;
+            for i in (1..12).step_by(2) {
+                let pos = start + i * 4;
+                plan.aux_f32_blob[pos..pos + 4].copy_from_slice(&sel_idx_1.to_le_bytes());
             }
-            let w0 = vec![1i8; 64 * 20];
-            let wr = vec![1i8; 64 * 16];
-            let (wx0_w, wx0_m) = append_dnnrt_lstm_weights(&mut b, &w0, 64, 20, None);
-            let (wr0_w, wr0_m) = append_dnnrt_lstm_weights(&mut b, &wr, 64, 16, None);
-            let aux0 = b.aux_f32_blob.len() as u64;
-            b.aux_f32_blob.extend_from_slice(&wr0_w.to_le_bytes());
-            b.aux_f32_blob.extend_from_slice(&wr0_m.to_le_bytes());
-            b.ops.push(OpDesc {
-                opcode: OpCode::LstmStepFused as u8,
-                epilogue_flags: EPILOGUE_GATE_GIFO | EPILOGUE_DNNRT_QMAT,
-                quant_dtype: DType::I8 as u8,
-                src0: 0, dst: 2, state_slot: 0, m: 1, k: 20, n: 64,
-                weight_off: wx0_w, meta_off: wx0_m, aux_off: aux0, param0: 16, param1: 1,
-                ..OpDesc::default()
-            });
-            for br in 0..2usize {
-                let (wx_w, wx_m) = append_dnnrt_lstm_weights(&mut b, &wr, 64, 16, None);
-                let (wr_w, wr_m) = append_dnnrt_lstm_weights(&mut b, &wr, 64, 16, None);
-                let aux = b.aux_f32_blob.len() as u64;
-                b.aux_f32_blob.extend_from_slice(&wr_w.to_le_bytes());
-                b.aux_f32_blob.extend_from_slice(&wr_m.to_le_bytes());
-                b.ops.push(OpDesc {
-                    opcode: OpCode::LstmStepFused as u8,
-                    epilogue_flags: EPILOGUE_GATE_GIFO | EPILOGUE_DNNRT_QMAT,
-                    quant_dtype: DType::I8 as u8,
-                    src0: 2, dst: (4 + br) as u16, state_slot: (2 + 2 * br) as u16,
-                    m: 1, k: 16, n: 64, weight_off: wx_w, meta_off: wx_m, aux_off: aux, param0: 16, param1: 1,
-                    ..OpDesc::default()
-                });
-                let aff_off = b.aux_f32_blob.len() as u64;
-                b.aux_f32_blob.extend_from_slice(&vec![0u8; 17 * 4]);
-                b.ops.push(OpDesc {
-                    opcode: OpCode::AffineF32 as u8,
-                    quant_dtype: DType::F32 as u8,
-                    src0: (4 + br) as u16, dst: 3, state_slot: NO_STATE,
-                    m: 1, k: 16, n: 1, aux_off: aff_off, param0: if br == 0 { 0 } else { aff1_col },
-                    ..OpDesc::default()
-                });
-            }
-            let sel_off = b.aux_f32_blob.len() as u64;
-            for c in 0..12u32 {
-                b.aux_f32_blob.extend_from_slice(&(if c % 2 == 0 { 0 } else { sel_idx_1 }).to_le_bytes());
-            }
-            b.ops.push(OpDesc {
-                opcode: OpCode::SelectorAlias as u8,
-                quant_dtype: DType::F32 as u8,
-                src0: 3, dst: 6, state_slot: NO_STATE, m: 1, k: 3, n: 12, aux_off: sel_off,
-                ..OpDesc::default()
-            });
-            b.ops.push(OpDesc {
-                opcode: OpCode::ElementwiseAct as u8,
-                quant_dtype: DType::F32 as u8,
-                src0: 6, dst: 7, state_slot: NO_STATE, m: 1, k: 12, n: 12,
-                param0: ActKind::Sigmoid as u32, aux_off: NO_OFFSET,
-                ..OpDesc::default()
-            });
-            b.build().expect("build variant")
+            EneSession::from_plan(plan, ScalarRefBackend)
+                .unwrap()
+                .is_branch_major()
         };
 
-        assert!(EneSession::new(build_variant(6, false, 1, 1), ScalarRefBackend).unwrap().is_branch_major());
-        assert!(!EneSession::new(build_variant(65, false, 1, 1), ScalarRefBackend).unwrap().is_branch_major());
-        assert!(!EneSession::new(build_variant(6, true, 1, 1), ScalarRefBackend).unwrap().is_branch_major());
-        assert!(!EneSession::new(build_variant(6, false, 0, 0), ScalarRefBackend).unwrap().is_branch_major());
-        assert!(!EneSession::new(build_variant(6, false, 1, 2), ScalarRefBackend).unwrap().is_branch_major());
+        assert!(is_branch_major(6, false, 1, 1));
+        assert!(!is_branch_major(65, false, 1, 1));
+        assert!(!is_branch_major(6, true, 1, 1));
+        assert!(!is_branch_major(6, false, 0, 0));
+        assert!(!is_branch_major(6, false, 1, 2));
     }
 
     #[test]
     fn wave5_interval_end_peak_raw_score_no_overlap_and_cooldown_suppresses_near_miss() {
-        use ene_format::{
-            ActKind, DType, EneBuilder, IoEntry, OpCode, OpDesc, TensorDesc, NO_OFFSET, NO_STATE,
-            TENSOR_FLAG_INPUT, TENSOR_FLAG_OUTPUT,
+        // Class 2 (glassBreak) = sigmoid(x[0]); all others = sigmoid(-8.0).
+        let mut b = Plan {
+            metadata_json: Some(
+                r#"{"model_id":"aed_linear_probe","skip_frame_count_hint":0}"#.into(),
+            ),
+            max_batch_m: 1,
+            step_ms_x10: 100,
+            peak_arena_bytes: 256,
+            ..Plan::default()
         };
-        use ene_kernels::ScalarRefBackend;
-
-        // Build an analytical 20->12 AED plan where class 2 (glassBreak) output = sigmoid(x[0])
-        // and all other classes = sigmoid(-8.0) ~= 0.0003.
-        let mut b = EneBuilder::new();
-        b.metadata_json = Some(
-            r#"{"format":"ENE1","model_id":"aed_linear_probe","skip_frame_count_hint":0}"#
-                .to_string(),
-        );
-        b.max_batch_m = 1;
-        b.step_ms_x10 = 100;
-        b.peak_arena_bytes = 256;
         b.tensors.push(TensorDesc {
             id: 0,
             arena_offset: 0,
@@ -1881,14 +1690,22 @@ mod tests {
             name_hash: 3,
             reserved2: 0,
         });
-        b.io_table.extend_from_slice(
-            &IoEntry { tensor_id: 0, direction: 0, rank: 2, reserved: 0, dims: [1, 20, 0, 0] }
-                .to_le_bytes(),
-        );
-        b.io_table.extend_from_slice(
-            &IoEntry { tensor_id: 2, direction: 1, rank: 2, reserved: 0, dims: [1, 12, 0, 0] }
-                .to_le_bytes(),
-        );
+        b.io_table.extend([
+            IoEntry {
+                tensor_id: 0,
+                direction: 0,
+                rank: 2,
+                reserved: 0,
+                dims: [1, 20, 0, 0],
+            },
+            IoEntry {
+                tensor_id: 2,
+                direction: 1,
+                rank: 2,
+                reserved: 0,
+                dims: [1, 12, 0, 0],
+            },
+        ]);
         for c in 0..12usize {
             let aff_off = b.aux_f32_blob.len() as u64;
             for k in 0..20usize {
@@ -1924,9 +1741,8 @@ mod tests {
             aux_off: NO_OFFSET,
             ..OpDesc::default()
         });
-        let bytes = b.build().expect("build probe aed");
-
-        let mut aed = AedPipeline::from_bytes(&bytes, ScalarRefBackend, 1).unwrap();
+        let session = EneSession::from_plan(b, ScalarRefBackend).unwrap();
+        let mut aed = AedPipeline::from_session(session, 1).unwrap();
         aed.set_reset_interval_frames(4);
         aed.set_emission_mode(AedEmissionMode::IntervalEnd);
         aed.set_class_cooldown_ms(2, 100).unwrap(); // 10 frames cooldown
@@ -1945,7 +1761,11 @@ mod tests {
         let s3 = aed.push_lfbe20_zero_alloc(&mid, false).unwrap().unwrap();
         assert!(s3.interval_reset);
         let bit = 1u32 << 2;
-        assert_eq!(s3.detected_mask & bit, bit, "IntervalEnd must emit latched detection");
+        assert_eq!(
+            s3.detected_mask & bit,
+            bit,
+            "IntervalEnd must emit latched detection"
+        );
         assert_eq!(
             s3.near_miss_mask & bit,
             0,
@@ -1961,11 +1781,19 @@ mod tests {
         // Peak at frame 4, near-miss on reset frame 7 -> BOTH detected_mask AND near_miss_mask MUST be 0!
         let _ = aed.push_lfbe20_zero_alloc(&high, false).unwrap().unwrap();
         let s5 = aed.push_lfbe20_zero_alloc(&mid, false).unwrap().unwrap();
-        assert_eq!(s5.near_miss_mask & bit, 0, "cooldown must suppress mid-interval near-miss");
+        assert_eq!(
+            s5.near_miss_mask & bit,
+            0,
+            "cooldown must suppress mid-interval near-miss"
+        );
         let _ = aed.push_lfbe20_zero_alloc(&mid, false).unwrap().unwrap();
         let s7 = aed.push_lfbe20_zero_alloc(&mid, false).unwrap().unwrap();
         assert!(s7.interval_reset);
-        assert_eq!(s7.detected_mask & bit, 0, "cooldown must suppress re-emission");
+        assert_eq!(
+            s7.detected_mask & bit,
+            0,
+            "cooldown must suppress re-emission"
+        );
         assert_eq!(
             s7.near_miss_mask & bit,
             0,

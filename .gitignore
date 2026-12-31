@@ -1,4 +1,9 @@
 /target/
+.DS_Store
+pryon.manifest
+pryon.config
+*.cfg
+*.cfg.json
 /build/
 *.ene
 *.bin

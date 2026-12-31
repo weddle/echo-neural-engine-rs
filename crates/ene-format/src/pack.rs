@@ -15,7 +15,7 @@ pub const PANEL_NR: usize = 4;
 pub const PANEL_K_STEP_I8: usize = 16;
 /// Inner K blocking step for `int16` packed panels (`4 * 8 * 2 B = 64 B`).
 pub const PANEL_K_STEP_I16: usize = 8;
-/// Required byte alignment for mmap-able weight/state/aux sections and arenas.
+/// Required byte alignment for staged weights, state and arenas.
 pub const CACHE_LINE_BYTES: usize = 64;
 
 /// Rounds `value` up to the next multiple of `align` (which must be a power of two).

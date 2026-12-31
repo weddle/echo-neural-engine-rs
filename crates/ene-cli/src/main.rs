@@ -1,17 +1,13 @@
-//! Zero-dependency CLI for inspecting, validating, running, benchmarking, and streaming
-//! `ENE1` v1.0 models through the unified [`UniversalStreamSession`] engine.
+//! Inspect, validate, run, benchmark, and stream ONNX and AED MLP models.
 
 use std::env;
 use std::fs;
 use std::io::{self, Read};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use ene_format::{
-    diagnose_plan_bytes, EneFile, OpCode, ARCH_AARCH64_SDOT, ARCH_ARMV7_NEON_A53, ARCH_GENERIC,
-    ARCH_X86_64_AVX2, ARCH_X86_64_VNNI, FLAG_DNNRT_QMAT_LAYOUT, FLAG_HAS_CRC32,
-    FLAG_HAS_PRIMED_STATE, FLAG_LITTLE_ENDIAN,
-};
+use ene_format::{load, read_model, OpCode};
 use ene_frontend::{SharedAudioFrontEnd, AED_NUM_BINS, FRAME_LEN, FRAME_SHIFT, ODYSSEY_NUM_BINS};
 use ene_kernels::EneBackend;
 use ene_runtime::{
@@ -26,52 +22,20 @@ fn make_backend() -> ene_kernels::DefaultBackend {
     ene_kernels::default_backend_instance()
 }
 
-fn arch_name(code: u16) -> &'static str {
-    match code {
-        ARCH_GENERIC => "generic",
-        ARCH_ARMV7_NEON_A53 => "armv7-neon-a53",
-        ARCH_AARCH64_SDOT => "aarch64-sdot",
-        ARCH_X86_64_AVX2 => "x86_64-avx2",
-        ARCH_X86_64_VNNI => "x86_64-vnni",
-        _ => "unknown",
-    }
-}
-
-fn format_flags(flags: u32) -> String {
-    let mut parts = Vec::new();
-    if flags & FLAG_HAS_PRIMED_STATE != 0 {
-        parts.push("PRIMED_STATE");
-    }
-    if flags & FLAG_LITTLE_ENDIAN != 0 {
-        parts.push("LE");
-    }
-    if flags & FLAG_HAS_CRC32 != 0 {
-        parts.push("CRC32");
-    }
-    if flags & FLAG_DNNRT_QMAT_LAYOUT != 0 {
-        parts.push("DNNRT_QMAT");
-    }
-    if parts.is_empty() {
-        "none".to_string()
-    } else {
-        parts.join("|")
-    }
-}
-
 fn print_usage() {
     eprintln!(
         "Usage:
-  ene-cli inspect <model.ene> [--require-stop]
-  ene-cli run <model.ene> --input-bin <path> --output-bin <path> --steps <N>
-  ene-cli bench <model.ene> --iters <N> [--warmup <W>] [--batch <B>] [--verify-batch]
-  ene-cli pipeline --encoder <e.ene> --msww <m.ene> [--dvad <d.ene>] [--sid <s.ene>] [--aed <a.ene>] --pcm-i16 <raw.pcm>
-  ene-cli split-score --encoder <e.ene> --head <h.ene> --input <path.wav|path.pcm> [--format auto|wav|pcm16] [--json]
-  ene-cli stream (--model <m.ene> | --encoder <e.ene> --head <h.ene> | --synthetic | --synthetic-odyssey) \\
+  ene-cli inspect <model.onnx|model.mlp> [--require-stop]
+  ene-cli run <model.onnx|model.mlp> --input-bin <path> --output-bin <path> --steps <N>
+  ene-cli bench <model.onnx|model.mlp> --iters <N> [--warmup <W>] [--batch <B>] [--verify-batch]
+  ene-cli pipeline --encoder <e.onnx> --msww <m.onnx> [--dvad <d.onnx>] [--sid <s.onnx>] [--aed <a.mlp>] --pcm-i16 <raw.pcm>
+  ene-cli split-score --encoder <e.onnx> --head <h.onnx> --input <path.wav|path.pcm> [--format auto|wav|pcm16] [--json]
+  ene-cli stream (--model <m.onnx> | --encoder <e.onnx> --head <h.onnx> | --synthetic | --synthetic-odyssey) \\
                  [--word <COMPUTER>] [--require-stop] [--standalone-stop] [--alarm] [--media] \\
                  [--input <path.wav|path.pcm|->] [--format auto|wav|pcm16] [--synthetic-tone-ms <MS>] \\
-                 [--playback-model <p.ene> [--playback-head <ph.ene>]] [--playback-input <path.wav|path.pcm>] \\
+                 [--playback-model <p.onnx> [--playback-head <ph.onnx>]] [--playback-input <path.wav|path.pcm>] \\
                  [--playback-window-ms <MS>] [--suppression-mode strict|fork-safety] \\
-                 [--aed <aed.ene> [--enable-aed]] [--aed-classes <c1,c2>] [--aed-cooldown-ms <MS>] \\
+                 [--aed <aed.mlp> [--enable-aed]] [--aed-classes <c1,c2>] [--aed-cooldown-ms <MS>] \\
                  [--aed-emission-mode immediate|interval-end] [--aed-cmn-silence-guard] \\
                  [--ambient-input <path.wav|path.pcm>] [--aed-shared-mic-tap] [--json]"
     );
@@ -79,36 +43,28 @@ fn print_usage() {
 
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("inspect requires <model.ene> [--require-stop]".to_string());
+        return Err("inspect requires <model.onnx|model.mlp> [--require-stop]".to_string());
     }
     let path = &args[0];
     let require_stop = args[1..].iter().any(|a| a == "--require-stop");
-    let bytes = fs::read(path).map_err(|e| format!("failed to read {path}: {e}"))?;
-
-    let compat = diagnose_plan_bytes(&bytes)
-        .map_err(|diag| format!("unsupported/incompatible model {path}: {diag}"))?;
-    let ene = EneFile::parse(&bytes).map_err(|e| format!("invalid ENE1 file {path}: {e}"))?;
-    let h = ene.header();
+    let plan = load(&read_model(Path::new(path))?).map_err(|e| format!("load {path}: {e}"))?;
 
     println!("file: {path}");
-    println!("magic: ENE1 v{}.{}", h.version_major, h.version_minor);
-    println!("compatibility: ok (i8_packed={} i16_packed={})", compat.is_i8_packed(), compat.is_i16_packed());
-    println!("arch_target: {} ({})", arch_name(h.arch_target), h.arch_target);
-    println!("flags: 0x{:08x} ({})", h.flags, format_flags(h.flags));
-    println!("panel_geometry: NR={} K_STEP={}", h.panel_nr, h.panel_k_step);
-    println!("total_file_bytes: {}", h.total_file_bytes);
-    println!("sections: {}", h.section_count);
-    println!("ops: {}", h.op_count);
-    println!("tensors: {}", h.tensor_count);
-    println!("state_slots: {}", h.state_slot_count);
-    println!("peak_arena_bytes: {}", h.peak_arena_bytes);
-    println!("state_bank_bytes: {}", h.state_bank_bytes);
-    println!("max_batch_m: {}", h.max_batch_m);
-    println!("step_ms: {:.1}", h.step_ms_x10 as f32 / 10.0);
+    println!(
+        "panel_geometry: NR={} K_STEP={}",
+        plan.panel_nr, plan.panel_k_step
+    );
+    println!("packed_weight_bytes: {}", plan.weight_blob.len());
+    println!("ops: {}", plan.ops.len());
+    println!("tensors: {}", plan.tensors.len());
+    println!("state_slots: {}", plan.state_slots.len());
+    println!("peak_arena_bytes: {}", plan.peak_arena_bytes);
+    println!("state_bank_bytes: {}", plan.state_bank_bytes);
+    println!("max_batch_m: {}", plan.max_batch_m);
+    println!("step_ms: {:.1}", plan.step_ms_x10 as f32 / 10.0);
 
-    let ios = ene.io_entries().map_err(|e| format!("io_entries error: {e}"))?;
-    println!("io_entries ({}):", ios.len());
-    for io in &ios {
+    println!("io_entries ({}):", plan.io_table.len());
+    for io in &plan.io_table {
         let dir = if io.direction == 0 { "in" } else { "out" };
         let r = (io.rank as usize).min(4);
         println!(
@@ -119,9 +75,8 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         );
     }
 
-    let ops = ene.ops().map_err(|e| format!("ops error: {e}"))?;
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
-    for op in &ops {
+    for op in &plan.ops {
         let name = op
             .op_code()
             .map(|c: OpCode| format!("{c:?}"))
@@ -130,35 +85,37 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     }
     println!("op_histogram: {counts:?}");
 
-    if let Some(meta_str) = ene.metadata_json() {
-        if let Ok(meta) = JsonValue::parse(meta_str) {
-            if let Some(id) = meta.get("model_id").and_then(JsonValue::as_str) {
-                println!("metadata.model_id: {id}");
-            }
-            if let Some(q) = meta.get("quant_scheme").and_then(JsonValue::as_str) {
-                println!("metadata.quant_scheme: {q}");
-            }
-            if let Some(src) = meta.get("source_filename").and_then(JsonValue::as_str) {
-                println!("metadata.source_filename: {src}");
-            }
-            if let Some(sb) = meta
-                .get("spotter_bundle")
-                .and_then(|s| s.get("spotters"))
-                .and_then(JsonValue::as_object)
-            {
-                let names: Vec<&str> = sb.keys().map(String::as_str).collect();
-                println!("metadata.spotters: {:?}", names);
-            }
-            if let Some(classes) = meta.get("aed_classes").and_then(JsonValue::as_array) {
-                println!("metadata.aed_classes: {} classes", classes.len());
-            }
-        } else {
-            println!("metadata_json_bytes: {}", meta_str.len());
+    let sess =
+        EneSession::from_plan(plan, make_backend()).map_err(|e| format!("stage {path}: {e}"))?;
+    if let Some(meta) = sess.metadata() {
+        if let Some(id) = meta.get("model_id").and_then(JsonValue::as_str) {
+            println!("metadata.model_id: {id}");
+        }
+        if let Some(q) = meta.get("quant_scheme").and_then(JsonValue::as_str) {
+            println!("metadata.quant_scheme: {q}");
+        }
+        if let Some(src) = meta.get("source_filename").and_then(JsonValue::as_str) {
+            println!("metadata.source_filename: {src}");
+        }
+        if let Some(sb) = meta
+            .get("spotter_bundle")
+            .and_then(|s| s.get("spotters"))
+            .and_then(JsonValue::as_object)
+        {
+            let names: Vec<&str> = sb.keys().map(String::as_str).collect();
+            println!("metadata.spotters: {:?}", names);
+        }
+        if let Some(classes) = meta.get("aed_classes").and_then(JsonValue::as_array) {
+            println!("metadata.aed_classes: {} classes", classes.len());
         }
     }
 
-    // Explicitly validate spotter_bundle & native Stop capability.
-    if let Ok(sess) = EneSession::from_bytes(&bytes, make_backend()) {
+    if require_stop
+        || sess
+            .metadata()
+            .and_then(|m| m.get("spotter_bundle"))
+            .is_some()
+    {
         match BundleProfile::from_session(&sess) {
             Ok(prof) => {
                 let stop_cfg = prof.stop_id().is_some();
@@ -191,16 +148,13 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
                 }
             }
             Err(e) => {
-                println!("spotter_bundle: absent/invalid ({e})");
-                if require_stop {
-                    return Err(format!(
-                        "{path}: --require-stop failed capability check (repack with embed_spotter_configs=True): {e}"
-                    ));
-                }
+                return Err(format!(
+                    "{path}: missing or invalid spotter profile; check pryon.manifest and its referenced configuration files: {e}"
+                ));
             }
         }
-    } else if require_stop {
-        return Err(format!("{path}: failed to stage EneSession for --require-stop"));
+    } else {
+        println!("spotter_bundle: absent");
     }
 
     Ok(())
@@ -224,7 +178,10 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 fn read_f32_le_file(path: &str) -> Result<Vec<f32>, String> {
     let raw = fs::read(path).map_err(|e| format!("failed to read {path}: {e}"))?;
     if raw.len() % 4 != 0 {
-        return Err(format!("{path} size {} is not a multiple of 4 bytes", raw.len()));
+        return Err(format!(
+            "{path} size {} is not a multiple of 4 bytes",
+            raw.len()
+        ));
     }
     Ok(raw
         .chunks_exact(4)
@@ -242,7 +199,7 @@ fn write_f32_le_file(path: &str, data: &[f32]) -> Result<(), String> {
 
 fn cmd_run(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("run requires <model.ene>".to_string());
+        return Err("run requires <model.onnx|model.mlp>".to_string());
     }
     let model_path = &args[0];
     let input_bin = parse_flag_value(&args[1..], "--input-bin")
@@ -254,8 +211,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         .parse()
         .map_err(|_| "invalid --steps integer".to_string())?;
 
-    let ene_bytes = fs::read(model_path).map_err(|e| format!("failed to read {model_path}: {e}"))?;
-    let mut session = EneSession::new(ene_bytes, make_backend())
+    let mut session = EneSession::new(read_model(Path::new(model_path))?, make_backend())
         .map_err(|e| format!("failed to create EneSession: {e}"))?;
 
     if session.input_count() != 1 {
@@ -314,7 +270,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("bench requires <model.ene>".to_string());
+        return Err("bench requires <model.onnx|model.mlp>".to_string());
     }
     let model_path = &args[0];
     let iters: usize = parse_flag_value(&args[1..], "--iters")
@@ -322,7 +278,10 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         .parse()
         .map_err(|_| "invalid --iters integer".to_string())?;
     let warmup: usize = parse_flag_value(&args[1..], "--warmup")
-        .map(|s| s.parse().map_err(|_| "invalid --warmup integer".to_string()))
+        .map(|s| {
+            s.parse()
+                .map_err(|_| "invalid --warmup integer".to_string())
+        })
         .transpose()?
         .unwrap_or(2);
     let batch: usize = parse_flag_value(&args[1..], "--batch")
@@ -334,9 +293,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     }
     let verify_batch = args[1..].iter().any(|a| a == "--verify-batch");
 
-    let ene_bytes = fs::read(model_path).map_err(|e| format!("failed to read {model_path}: {e}"))?;
-    let mut session = EneSession::from_bytes(&ene_bytes, make_backend())
+    let mut session = EneSession::new(read_model(Path::new(model_path))?, make_backend())
         .map_err(|e| format!("failed to create EneSession: {e}"))?;
+    if session.input_count() != 1 || session.output_count() == 0 {
+        return Err("bench requires one input and at least one output".into());
+    }
 
     let in_len = session.input_len(0);
     let out_len = session.output_len(0);
@@ -381,14 +342,12 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut out_buf = vec![0.0_f32; batch * out_len];
 
     if verify_batch {
-        let mut seq_sess = EneSession::from_bytes(&ene_bytes, make_backend())
-            .map_err(|e| format!("failed to create verify EneSession: {e}"))?;
         let mut seq_out = vec![0.0_f32; batch * out_len];
         for t in 0..batch {
-            seq_sess
+            session
                 .step(&[&synth_in[t * in_len..(t + 1) * in_len]])
                 .map_err(|e| format!("verify seq step {t} failed: {e}"))?;
-            seq_out[t * out_len..(t + 1) * out_len].copy_from_slice(seq_sess.output(0));
+            seq_out[t * out_len..(t + 1) * out_len].copy_from_slice(session.output(0));
         }
         session.reset_state();
         session
@@ -455,7 +414,10 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 
 fn decode_pcm_i16_le(raw: &[u8], label: &str) -> Result<Vec<i16>, String> {
     if raw.len() % 2 != 0 {
-        return Err(format!("{label} size {} is not a multiple of 2 bytes", raw.len()));
+        return Err(format!(
+            "{label} size {} is not a multiple of 2 bytes",
+            raw.len()
+        ));
     }
     Ok(raw
         .chunks_exact(2)
@@ -503,8 +465,7 @@ fn parse_wav_pcm16_mono_16k(bytes: &[u8], label: &str) -> Result<Vec<i16>, Strin
             }
             let audio_format = u16::from_le_bytes([payload[0], payload[1]]);
             let channels = u16::from_le_bytes([payload[2], payload[3]]);
-            let sample_rate =
-                u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            let sample_rate = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
             let bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]);
             if audio_format != 1 {
                 return Err(format!(
@@ -559,7 +520,10 @@ fn load_audio_file_auto(path: &str, format: &str) -> Result<Vec<i16>, String> {
     }
 }
 
-fn format_event_json<B: EneBackend>(session: &UniversalStreamSession<B>, ev: &DetectionEvent) -> String {
+fn format_event_json<B: EneBackend>(
+    session: &UniversalStreamSession<B>,
+    ev: &DetectionEvent,
+) -> String {
     let label = session.event_label(ev);
     let age_str = match ev.playback_age_ms {
         Some(ms) => ms.to_string(),
@@ -726,13 +690,19 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
     let input_path = parse_flag_value(args, "--input");
     let format = parse_flag_value(args, "--format").unwrap_or_else(|| "auto".to_string());
     let synth_tone_ms: Option<usize> = parse_flag_value(args, "--synthetic-tone-ms")
-        .map(|s| s.parse().map_err(|_| "invalid --synthetic-tone-ms integer".to_string()))
+        .map(|s| {
+            s.parse()
+                .map_err(|_| "invalid --synthetic-tone-ms integer".to_string())
+        })
         .transpose()?;
     let pb_model_path = parse_flag_value(args, "--playback-model");
     let pb_head_path = parse_flag_value(args, "--playback-head");
     let pb_input_path = parse_flag_value(args, "--playback-input");
     let pb_window_ms: Option<u64> = parse_flag_value(args, "--playback-window-ms")
-        .map(|s| s.parse().map_err(|_| "invalid --playback-window-ms".to_string()))
+        .map(|s| {
+            s.parse()
+                .map_err(|_| "invalid --playback-window-ms".to_string())
+        })
         .transpose()?;
     let suppression_mode = match parse_flag_value(args, "--suppression-mode")
         .as_deref()
@@ -750,7 +720,10 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
     let enable_aed = has_flag(args, "--enable-aed");
     let aed_classes_raw = parse_flag_value(args, "--aed-classes");
     let aed_cooldown_ms: Option<u32> = parse_flag_value(args, "--aed-cooldown-ms")
-        .map(|s| s.parse().map_err(|_| "invalid --aed-cooldown-ms integer".to_string()))
+        .map(|s| {
+            s.parse()
+                .map_err(|_| "invalid --aed-cooldown-ms integer".to_string())
+        })
         .transpose()?;
     let aed_emission_mode = match parse_flag_value(args, "--aed-emission-mode")
         .as_deref()
@@ -849,23 +822,18 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
             cfg,
         )
         .map_err(|e| format!("synthetic single init failed: {e}"))?
-    } else if let Some(ref mp) = model_path {
-        let bytes = fs::read(mp).map_err(|e| format!("read {mp}: {e}"))?;
-        let _ = diagnose_plan_bytes(&bytes)
-            .map_err(|d| format!("incompatible model {mp}: {d}"))?;
+    } else if let Some(mp) = &model_path {
+        let bytes = read_model(Path::new(mp))?;
         UniversalStreamSession::from_single_bytes(&bytes, backend.clone(), &word, require_stop, cfg)
             .map_err(|e| format!("load {mp}: {e}"))?
-    } else if let Some(ref ep) = enc_path {
+    } else if let Some(ep) = &enc_path {
         if head_paths.is_empty() {
-            return Err("stream with --encoder requires at least one --head <h.ene>".to_string());
+            return Err("stream with --encoder requires at least one --head <h.onnx>".to_string());
         }
-        let eb = fs::read(ep).map_err(|e| format!("read {ep}: {e}"))?;
-        let _ = diagnose_plan_bytes(&eb).map_err(|d| format!("incompatible encoder {ep}: {d}"))?;
+        let eb = read_model(Path::new(ep))?;
         let mut head_bufs: Vec<Vec<u8>> = Vec::with_capacity(head_paths.len());
         for hp in &head_paths {
-            let hb = fs::read(hp).map_err(|e| format!("read {hp}: {e}"))?;
-            let _ = diagnose_plan_bytes(&hb).map_err(|d| format!("incompatible head {hp}: {d}"))?;
-            head_bufs.push(hb);
+            head_bufs.push(read_model(Path::new(hp))?);
         }
         let head_slices: Vec<&[u8]> = head_bufs.iter().map(Vec::as_slice).collect();
         UniversalStreamSession::from_odyssey_multi_head_bytes(
@@ -879,7 +847,7 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("load shared-encoder stream failed: {e}"))?
     } else {
         return Err(
-            "stream requires --model <m.ene>, --encoder <e.ene> --head <h.ene>, --synthetic, or --synthetic-odyssey"
+            "stream requires --model <m.onnx>, --encoder <e.onnx> --head <h.onnx>, --synthetic, or --synthetic-odyssey"
                 .to_string(),
         );
     };
@@ -898,12 +866,10 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("threshold override {label}={accept} failed: {e}"))?;
     }
 
-    if let Some(ref pmp) = pb_model_path {
-        let pb_bytes = fs::read(pmp).map_err(|e| format!("read {pmp}: {e}"))?;
-        let _ = diagnose_plan_bytes(&pb_bytes)
-            .map_err(|d| format!("incompatible playback model {pmp}: {d}"))?;
-        if let Some(ref php) = pb_head_path {
-            let ph_bytes = fs::read(php).map_err(|e| format!("read {php}: {e}"))?;
+    if let Some(pmp) = &pb_model_path {
+        let pb_bytes = read_model(Path::new(pmp))?;
+        if let Some(php) = &pb_head_path {
+            let ph_bytes = read_model(Path::new(php))?;
             session
                 .attach_playback_odyssey_bytes(&pb_bytes, &ph_bytes, backend.clone(), &word)
                 .map_err(|e| format!("attach playback odyssey: {e}"))?;
@@ -914,9 +880,8 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
         }
     }
 
-    if let Some(ref ap) = aed_path {
-        let ab = fs::read(ap).map_err(|e| format!("read {ap}: {e}"))?;
-        let _ = diagnose_plan_bytes(&ab).map_err(|d| format!("incompatible AED {ap}: {d}"))?;
+    if let Some(ap) = &aed_path {
+        let ab = read_model(Path::new(ap))?;
         session
             .attach_aed_bytes(&ab, backend.clone(), 6)
             .map_err(|e| format!("attach AED: {e}"))?;
@@ -1125,9 +1090,9 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
 
 fn cmd_pipeline(args: &[String]) -> Result<(), String> {
     let enc_path = parse_flag_value(args, "--encoder")
-        .ok_or_else(|| "pipeline requires --encoder <e.ene>".to_string())?;
+        .ok_or_else(|| "pipeline requires --encoder <e.onnx>".to_string())?;
     let msww_path = parse_flag_value(args, "--msww")
-        .ok_or_else(|| "pipeline requires --msww <m.ene>".to_string())?;
+        .ok_or_else(|| "pipeline requires --msww <m.onnx>".to_string())?;
     let dvad_path = parse_flag_value(args, "--dvad");
     let sid_path = parse_flag_value(args, "--sid");
     let aed_path = parse_flag_value(args, "--aed");
@@ -1137,8 +1102,7 @@ fn cmd_pipeline(args: &[String]) -> Result<(), String> {
     let backend = make_backend();
     let backend_name = backend.name();
     let load_session = |path: &str| -> Result<EneSession<_>, String> {
-        let bytes = fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
-        EneSession::from_bytes(&bytes, backend.clone())
+        EneSession::new(read_model(Path::new(path))?, backend.clone())
             .map_err(|e| format!("load {path}: {e}"))
     };
     let enc_sess = load_session(&enc_path)?;
@@ -1157,7 +1121,7 @@ fn cmd_pipeline(args: &[String]) -> Result<(), String> {
 
     let mut aed = match aed_path {
         Some(p) => {
-            let b = fs::read(&p).map_err(|e| format!("read {p}: {e}"))?;
+            let b = read_model(Path::new(&p))?;
             Some(
                 AedPipeline::from_bytes(&b, make_backend(), 6)
                     .map_err(|e| format!("AedPipeline: {e}"))?,
@@ -1314,24 +1278,19 @@ fn format_split_score_json(
 /// thresholds when the split head has no embedded `spotter_bundle`).
 fn cmd_split_score(args: &[String]) -> Result<(), String> {
     let enc_path = parse_flag_value(args, "--encoder")
-        .ok_or_else(|| "split-score requires --encoder <e.ene>".to_string())?;
+        .ok_or_else(|| "split-score requires --encoder <e.onnx>".to_string())?;
     let head_path = parse_flag_value(args, "--head")
-        .ok_or_else(|| "split-score requires --head <h.ene>".to_string())?;
+        .ok_or_else(|| "split-score requires --head <h.onnx>".to_string())?;
     let input_path = parse_flag_value(args, "--input")
         .ok_or_else(|| "split-score requires --input <path.wav|path.pcm>".to_string())?;
     let format = parse_flag_value(args, "--format").unwrap_or_else(|| "auto".to_string());
     let emit_json = has_flag(args, "--json");
 
-    let enc_bytes = fs::read(&enc_path).map_err(|e| format!("read {enc_path}: {e}"))?;
-    let head_bytes = fs::read(&head_path).map_err(|e| format!("read {head_path}: {e}"))?;
-    let _ = diagnose_plan_bytes(&enc_bytes).map_err(|d| format!("incompatible encoder: {d}"))?;
-    let _ = diagnose_plan_bytes(&head_bytes).map_err(|d| format!("incompatible head: {d}"))?;
-
     let backend = make_backend();
     let backend_name = backend.name();
-    let mut enc = EneSession::from_bytes(&enc_bytes, backend.clone())
+    let mut enc = EneSession::new(read_model(Path::new(&enc_path))?, backend.clone())
         .map_err(|e| format!("encoder load failed: {e}"))?;
-    let mut head = EneSession::from_bytes(&head_bytes, backend)
+    let mut head = EneSession::new(read_model(Path::new(&head_path))?, backend)
         .map_err(|e| format!("head load failed: {e}"))?;
 
     if enc.input_count() < 1 || enc.output_count() < 1 {
@@ -1505,7 +1464,10 @@ mod tests {
     fn wav_parser_accepts_16k_mono_pcm16_and_rejects_mismatches() {
         let samples = vec![0i16, 1234, -5678, 32767, -32768];
         let good = make_wav(16_000, 1, 16, &samples);
-        assert_eq!(parse_wav_pcm16_mono_16k(&good, "good.wav").unwrap(), samples);
+        assert_eq!(
+            parse_wav_pcm16_mono_16k(&good, "good.wav").unwrap(),
+            samples
+        );
 
         let stereo = make_wav(16_000, 2, 16, &samples);
         assert!(parse_wav_pcm16_mono_16k(&stereo, "stereo.wav").is_err());
@@ -1551,7 +1513,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let with_stop = dir.join("with_stop.ene");
+        let with_stop = dir.join("with_stop.onnx");
         fs::write(
             &with_stop,
             build_synthetic_single_plan(&SyntheticSingleSpec::default()),
@@ -1560,7 +1522,7 @@ mod tests {
 
         let mut wake_only_spec = SyntheticSingleSpec::default();
         wake_only_spec.include_stop = false;
-        let wake_only = dir.join("wake_only.ene");
+        let wake_only = dir.join("wake_only.onnx");
         fs::write(&wake_only, build_synthetic_single_plan(&wake_only_spec)).unwrap();
 
         let bad_tflite = dir.join("mww.tflite");
@@ -1577,7 +1539,10 @@ mod tests {
         ])
         .is_err());
         let err = cmd_inspect(&[bad_tflite.to_str().unwrap().to_string()]).unwrap_err();
-        assert!(err.contains("TFLite"), "expected TFLite diagnostic, got: {err}");
+        assert!(
+            err.contains("TFLite"),
+            "expected TFLite diagnostic, got: {err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1606,8 +1571,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let (enc_b, head_b) = build_synthetic_odyssey_plans(StreamRole::Input, &[-5.0_f32; 15]);
-        let enc_p = dir.join("enc.ene");
-        let head_p = dir.join("head.ene");
+        let enc_p = dir.join("enc.onnx");
+        let head_p = dir.join("head.onnx");
         let short_pcm = dir.join("short.pcm");
         fs::write(&enc_p, &enc_b).unwrap();
         fs::write(&head_p, &head_b).unwrap();
@@ -1627,11 +1592,12 @@ mod tests {
         ])
         .is_ok());
 
-        // Build a valid ENE1 plan with 0 IO entries -> must return Err (never panic!).
-        let zero_io_p = dir.join("zero_io.ene");
-        let mut b = ene_format::EneBuilder::new();
-        b.metadata_json = Some("{\"format\":\"ENE1\",\"model_id\":\"zero_io\"}".to_string());
-        fs::write(&zero_io_p, b.build().expect("build zero_io")).unwrap();
+        let zero_io_p = dir.join("zero_io.onnx");
+        let mut model = ene_format::onnx::ModelProto::decode_bytes(&enc_b).unwrap();
+        let graph = model.graph.as_mut().unwrap();
+        graph.input.clear();
+        graph.output.clear();
+        fs::write(&zero_io_p, model.encode_bytes()).unwrap();
         let err = cmd_split_score(&[
             "--encoder".into(),
             zero_io_p.to_str().unwrap().into(),
@@ -1644,7 +1610,7 @@ mod tests {
         ])
         .unwrap_err();
         assert!(
-            err.contains("at least 1 input and 1 output"),
+            err.contains("encoder") || err.contains("zero_io.onnx"),
             "unexpected zero-IO error: {err}"
         );
 

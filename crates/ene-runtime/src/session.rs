@@ -1,11 +1,11 @@
-//! Zero-allocation-per-step `ENE1` runtime session executing packed plans via [`EneBackend`].
+//! Compile source graphs once, then execute packed operations via [`EneBackend`].
 
 use core::fmt;
 use core::ops::Range;
 use std::sync::Arc;
 
 use ene_format::{
-    checked_align_up, ActKind, DType, EneError, EneFile, EneHeader, IoEntry, OpCode, StateSlotDesc,
+    checked_align_up, ActKind, DType, EneError, Plan, IoEntry, OpCode, StateSlotDesc,
     StateSlotKind, TensorDesc, EPILOGUE_GATE_GIFO, EPILOGUE_RELU, EPILOGUE_SIGMOID,
     EPILOGUE_SOFTMAX, NO_INIT_BLOB, NO_OFFSET, NO_STATE, NO_TENSOR, PANEL_K_STEP_I16,
     PANEL_K_STEP_I8, PANEL_NR,
@@ -290,7 +290,8 @@ struct BranchMajorPlan {
 
 // Mic and render use the same compiled model, never the same streaming state.
 struct CompiledPlan {
-    header: EneHeader,
+    arena_bytes: usize,
+    state_bytes: usize,
     metadata_json: Option<String>,
     metadata: Option<JsonValue>,
     primed_state_init: Vec<u8>,
@@ -311,7 +312,7 @@ struct CompiledPlan {
     max_conv_out: usize,
 }
 
-/// Reusable, zero-allocation-per-step execution session for a compiled `.ene` v1.0 model.
+/// Reusable, zero-allocation-per-step execution session for a model.
 pub struct EneSession<B: EneBackend> {
     backend: B,
     plan: Arc<CompiledPlan>,
@@ -337,13 +338,18 @@ impl<B: EneBackend> EneSession<B> {
         Self::from_bytes(&ene_bytes, backend)
     }
 
-    /// Parses and stages a session directly from a borrowed `.ene` byte slice (e.g. `mmap`
-    /// or a short-lived file buffer that the caller drops immediately after construction).
-    pub fn from_bytes(ene_bytes: &[u8], backend: B) -> Result<Self, RuntimeError> {
-        let ene = EneFile::parse(ene_bytes)?;
-        let header = *ene.header();
-        let panel_nr = header.panel_nr as usize;
-        let panel_k_step = header.panel_k_step as usize;
+    /// Import a source graph from memory. Use `ene_format::read_model` to resolve sidecars.
+    pub fn from_bytes(bytes: &[u8], backend: B) -> Result<Self, RuntimeError> {
+        let plan = ene_format::load(bytes).map_err(RuntimeError::Pipeline)?;
+        Self::from_plan(plan, backend)
+    }
+
+    /// Consume a lowered graph without serializing it or decoding the source twice.
+    pub fn from_plan(plan: Plan, backend: B) -> Result<Self, RuntimeError> {
+        let panel_nr = plan.panel_nr as usize;
+        let panel_k_step = plan.panel_k_step as usize;
+        let arena_bytes = plan.peak_arena_bytes as usize;
+        let state_bytes = plan.state_bank_bytes as usize;
         if panel_nr != PANEL_NR
             || (panel_k_step != PANEL_K_STEP_I8 && panel_k_step != PANEL_K_STEP_I16)
         {
@@ -355,25 +361,30 @@ impl<B: EneBackend> EneSession<B> {
             });
         }
 
-        let metadata_json = ene.metadata_json().map(ToOwned::to_owned);
+        let metadata_json = plan.metadata_json;
         let metadata = match metadata_json.as_deref() {
             Some(s) => Some(JsonValue::parse(s).map_err(RuntimeError::InvalidMetadata)?),
             None => None,
         };
 
-        let raw_tensors = ene.tensors()?;
+        let raw_tensors = plan.tensors;
         let mut tensor_slots = Vec::with_capacity(raw_tensors.len());
         for td in &raw_tensors {
-            tensor_slots.push(build_tensor_slot(td, header.peak_arena_bytes as usize)?);
+            tensor_slots.push(build_tensor_slot(td, arena_bytes)?);
         }
 
-        let raw_states = ene.state_slots()?;
+        let raw_states = plan.state_slots;
         let mut state_slots = Vec::with_capacity(raw_states.len());
         for sd in &raw_states {
-            state_slots.push(build_state_slot(sd, header.state_bank_bytes as usize)?);
+            if sd.init_blob_offset != NO_INIT_BLOB
+                && u64::from(sd.init_blob_offset) + u64::from(sd.byte_len) > plan.primed_state_init.len() as u64
+            {
+                return Err(RuntimeError::Pipeline("truncated initial state".into()));
+            }
+            state_slots.push(build_state_slot(sd, state_bytes)?);
         }
 
-        let io_entries = ene.io_entries()?;
+        let io_entries = plan.io_table;
         let mut inputs = Vec::new();
         let mut outputs = Vec::new();
         for entry in io_entries {
@@ -428,9 +439,9 @@ impl<B: EneBackend> EneSession<B> {
             }
         }
 
-        let wb = ene.weight_blob();
-        let ab = ene.aux_f32_blob();
-        let raw_ops = ene.ops()?;
+        let wb = &plan.weight_blob[..];
+        let ab = &plan.aux_f32_blob[..];
+        let raw_ops = plan.ops;
         let mut ops = Vec::with_capacity(raw_ops.len());
         let mut lstm_wr_metas = Vec::new();
         let (total_i8_elems, total_i16_elems) =
@@ -1236,12 +1247,13 @@ impl<B: EneBackend> EneSession<B> {
         debug_assert_eq!(weight_i16_cursor, weights_i16.len());
 
         let branch_major_plan =
-            detect_branch_major_plan(&inputs, &outputs, &ops, &state_slots, &header);
+            detect_branch_major_plan(&inputs, &outputs, &ops, &state_slots, plan.max_batch_m);
         let plan = Arc::new(CompiledPlan {
-            header,
+            arena_bytes,
+            state_bytes,
             metadata_json,
             metadata,
-            primed_state_init: ene.primed_state_init().to_vec(),
+            primed_state_init: plan.primed_state_init,
             state_slots,
             weights_i8,
             weights_i16,
@@ -1275,8 +1287,8 @@ impl<B: EneBackend> EneSession<B> {
         };
         let mut session = Self {
             backend,
-            arena: AlignedBuf::zeroed((plan.header.peak_arena_bytes as usize).div_ceil(4)),
-            state_bank: AlignedBuf::zeroed((plan.header.state_bank_bytes as usize).div_ceil(4)),
+            arena: AlignedBuf::zeroed(plan.arena_bytes.div_ceil(4)),
+            state_bank: AlignedBuf::zeroed(plan.state_bytes.div_ceil(4)),
             ring_heads: vec![0; plan.state_slots.len()],
             q_a_buf: vec![0i8; plan.max_q_a],
             q_a_i16_buf: vec![0i16; plan.max_q_a_i16],
@@ -1308,11 +1320,6 @@ impl<B: EneBackend> EneSession<B> {
     #[inline]
     pub fn backend_name(&self) -> &'static str {
         self.backend.name()
-    }
-
-    #[inline]
-    pub fn header(&self) -> &EneHeader {
-        &self.plan.header
     }
 
     #[inline]
@@ -1367,12 +1374,12 @@ impl<B: EneBackend> EneSession<B> {
 
     #[inline]
     pub fn arena_bytes(&self) -> usize {
-        self.plan.header.peak_arena_bytes as usize
+        self.plan.arena_bytes
     }
 
     #[inline]
     pub fn state_bank_bytes(&self) -> usize {
-        self.plan.header.state_bank_bytes as usize
+        self.plan.state_bytes
     }
 
     #[inline]
@@ -2325,7 +2332,7 @@ fn detect_branch_major_plan(
     outputs: &[IoBinding],
     ops: &[CompiledOp],
     state_slots: &[StateSlot],
-    header: &EneHeader,
+    max_batch_m: u16,
 ) -> Option<BranchMajorPlan> {
     if inputs.len() != 1 || outputs.len() != 1 {
         return None;
@@ -2333,7 +2340,7 @@ fn detect_branch_major_plan(
     if ops.len() < 5 || (ops.len() - 3) % 2 != 0 {
         return None;
     }
-    let header_batch_m = header.max_batch_m as usize;
+    let header_batch_m = max_batch_m as usize;
     if header_batch_m > MAX_BRANCH_MAJOR_BATCH_T {
         return None;
     }
