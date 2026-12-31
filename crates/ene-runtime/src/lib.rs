@@ -4,12 +4,20 @@ pub mod aed;
 pub mod aligned;
 pub mod meta;
 pub mod odyssey;
+pub mod playback;
+pub mod profile;
+pub mod reducer;
 pub mod session;
+pub mod stream;
+pub mod synth;
+#[cfg(test)]
+mod tests_stop;
 
 pub use aed::{
     causal_moving_median, decide_regular, default_aed_classes, update_energy_gate, AedClassInfo,
-    AedPipeline, AedRegularDecision, AedRepeatConfig, AedRepeatEmission, AedRepeatPatternDetector,
-    AedResult, CausalMedianFilter5, AED_ENERGY_THRESHOLD_DEFAULT, AED_ENERGY_THRESHOLD_DISABLED,
+    AedCmnSilenceGuard, AedEmissionMode, AedFrameSummary, AedPipeline, AedRegularDecision,
+    AedRepeatConfig, AedRepeatEmission, AedRepeatPatternDetector, AedResult, CausalMedianFilter5,
+    AED_ENERGY_THRESHOLD_DEFAULT, AED_ENERGY_THRESHOLD_DISABLED,
     AED_ENERGY_THRESHOLD_HUMAN_PRESENCE, AED_NUM_CLASSES, AED_RESET_INTERVAL_FRAMES_V1,
     AED_RESET_INTERVAL_MSEC_V1,
 };
@@ -26,7 +34,39 @@ pub use odyssey::{
     SID_NO_TTS_THRESHOLD, SID_PROFILE_MAX_AGE_MSEC, SID_RING_CAPACITY, SID_SCD_THRESHOLD,
     SID_SOS_OFFSET_MSEC,
 };
+pub use playback::{
+    DiagnosticEntry, DiagnosticRing, OwnerTag, PlaybackPolicyConfig, PlaybackReferenceStatus,
+    PlaybackTracker, SpeechMark, SuppressionDecision, SuppressionMode, DIAGNOSTIC_RING_CAPACITY,
+    DIAGNOSTIC_SESSION_TTL_MS, MAX_RETROSPECTIVE_HOLD_MS, MIN_PLAYBACK_DELTA_MS_FLOOR,
+    SHOW_DEFAULT_PLAYBACK_WINDOW_MS,
+};
+pub use profile::{
+    BundleProfile, ClassifierKind, ClientPredicate, ClientProperty, ClientPropertySet,
+    ProfileError, ResolvedThresholds, ServiceContext, SpotterComponentProfile, SpotterId,
+    SpotterProfile, StateMachineConfig, StopOverride, StreamRole, ThresholdOverride,
+    ThresholdSource, ThresholdSpec, PROFILE_SCHEMA_VERSION,
+};
+pub use reducer::{
+    CandidateEvidence, ModelCapabilities, RejectionReason, SpotterCapability, SpotterEngine,
+    StepDecision, StopEligibilityMode, WakeReducer, MAX_EMB_DIM, MAX_STEP_HOPS,
+    STANDALONE_FRAMES_PER_STEP,
+};
 pub use session::{EneSession, RuntimeError};
+pub use stream::{
+    classify_attribution, AedStream, CandidateAttribution, DetectionEvent, DetectionEventKind,
+    HeldStopMetadata, PairedRenderFilter, PairedRenderVerdict, ReplyTelemetry, UniversalStepOutput,
+    UniversalStreamConfig, UniversalStreamSession, PAIRED_RENDER_BLOCK_SAMPLES,
+    PAIRED_RENDER_SILENT_TAIL_BLOCKS,
+};
+pub use ene_kernels::{
+    active_backend_name, active_backend_name_cstr, default_backend_instance, DefaultBackend,
+    ACTIVE_BACKEND_NAME,
+};
+pub use synth::{
+    build_synthetic_aed_plan, build_synthetic_odyssey_plans,
+    build_synthetic_odyssey_single_word_head, build_synthetic_single_plan, SyntheticSingleSpec,
+    SYNTHETIC_BUNDLE_SHA256,
+};
 
 #[cfg(test)]
 mod tests {

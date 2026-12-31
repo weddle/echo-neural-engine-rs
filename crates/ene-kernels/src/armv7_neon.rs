@@ -27,7 +27,7 @@ use crate::{
 
 const KC_I16_BLOCKS: usize = KC_I16_TILE / PANEL_K_STEP_I16;
 
-/// IEEE-754 RNE magic bias (`1.5 * 2^23`), matching `libpryon.so` (`0x01a4d458`).
+/// IEEE-754 RNE magic bias (`1.5 * 2^23`), matching `libpryon.so`.
 const RNE_MAGIC_F32: f32 = 12_582_912.0;
 const RNE_MAGIC_BITS: i32 = 0x4B40_0000_u32 as i32;
 
@@ -47,7 +47,7 @@ unsafe fn load_a_tail_16(src: *const i8, valid_k: usize, buf: &mut [i8; 16]) {
     core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), valid_k);
 }
 
-/// Runs `k_blocks` iterations of the `MR=2, NR=4` NEON inner loop (`docs/03` §3.3).
+/// Runs `k_blocks` iterations of the `MR=2, NR=4` NEON inner loop.
 ///
 /// Overflow-free for both `CPUNK` (`[0, 127] * [-128, 127]`: `2 * 127 * 128 = 32,512 < 32,767`)
 /// and shifted `pryon_i8` (`[-65, 64] * [-128, 127]`: `2 * 65 * 128 = 16,640 < 32,767`).
@@ -133,7 +133,7 @@ unsafe fn mr2_nr4_blocks_neon(
     );
 }
 
-/// Runs `k_blocks` iterations of the `MR=1, NR=8` NEON inner loop (`docs/03` §3.5),
+/// Runs `k_blocks` iterations of the `MR=1, NR=8` NEON inner loop,
 /// reading two adjacent `NR=4` panels simultaneously.
 #[inline(never)]
 unsafe fn mr1_nr8_blocks_neon(
@@ -830,7 +830,7 @@ pub fn neon_gemm_i16_i32_nr4_k8(
     }
 }
 
-/// NEON-vectorized `min` / `max` reduction over `count_4 * 4` floats (`0x01a4dc84`).
+/// NEON-vectorized `min` / `max` reduction over `count_4 * 4` floats.
 #[inline]
 unsafe fn minmax_f32_neon(ptr: *const f32, count_4: usize) -> (f32, f32) {
     debug_assert!(count_4 > 0);
@@ -865,7 +865,7 @@ unsafe fn minmax_f32_neon(ptr: *const f32, count_4: usize) -> (f32, f32) {
     (out_min, out_max)
 }
 
-/// NEON magic-rounding quantization loop matching `libpryon.so` (`0x01a4d458`).
+/// NEON magic-rounding quantization loop matching `libpryon.so`.
 #[inline]
 unsafe fn quantize_cpunk_8x_neon(
     src: *const f32,
@@ -924,7 +924,7 @@ unsafe fn quantize_cpunk_8x_neon(
     sum_a
 }
 
-/// NEON magic-rounding `i16` quantization loop matching `libpryon.so` (`0x01a4d878`).
+/// NEON magic-rounding `i16` quantization loop matching `libpryon.so`.
 #[inline]
 unsafe fn quantize_cpunk_i16_8x_neon(
     src: *const f32,

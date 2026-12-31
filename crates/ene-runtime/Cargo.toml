@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Zero-dependency zero-allocation-per-step ENE1 runtime session, Odyssey MSWW pipeline, and AED pipeline."
+description = "Zero-dependency ENE1 runtime session, Odyssey MSWW pipeline, and AED pipeline."
+
+[features]
+default = []
+armv7-neon = ["ene-kernels/armv7-neon"]
 
 [dependencies]
 ene-format = { path = "../ene-format" }

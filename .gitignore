@@ -10,3 +10,11 @@
 *.raw
 *.pcm
 *.wav
+*.flac
+*.m4a
+*.npy
+*.npz
+*.weights
+*.onnx.gz
+*.mlp.gz
+*.ene.gz

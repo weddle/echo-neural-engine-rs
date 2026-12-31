@@ -2,6 +2,7 @@
 
 use core::fmt;
 use core::ops::Range;
+use std::sync::Arc;
 
 use ene_format::{
     checked_align_up, ActKind, DType, EneError, EneFile, EneHeader, IoEntry, OpCode, StateSlotDesc,
@@ -230,6 +231,7 @@ enum CompiledOp {
         inp_d: usize,
         n_gates: usize,
         gifo_order: bool,
+        is_i16: bool,
         wx_start: usize,
         wx_len: usize,
         wx_meta: GemmMeta,
@@ -286,9 +288,8 @@ struct BranchMajorPlan {
     max_batch_t: usize,
 }
 
-/// Reusable, zero-allocation-per-step execution session for a compiled `.ene` v1.0 model.
-pub struct EneSession<B: EneBackend> {
-    backend: B,
+// Mic and render use the same compiled model, never the same streaming state.
+struct CompiledPlan {
     header: EneHeader,
     metadata_json: Option<String>,
     metadata: Option<JsonValue>,
@@ -296,12 +297,27 @@ pub struct EneSession<B: EneBackend> {
     state_slots: Vec<StateSlot>,
     weights_i8: AlignedBuf<i8>,
     weights_i16: AlignedBuf<i16>,
-    arena: AlignedBuf<f32>,
-    state_bank: AlignedBuf<f32>,
-    ring_heads: Vec<usize>,
     inputs: Vec<IoBinding>,
     outputs: Vec<IoBinding>,
     ops: Vec<CompiledOp>,
+    lstm_wr_metas: Vec<GemmMeta>,
+    branch_major_plan: Option<BranchMajorPlan>,
+    max_q_a: usize,
+    max_q_a_i16: usize,
+    max_m: usize,
+    max_lstm_n: usize,
+    max_res_copy: usize,
+    max_im2col: usize,
+    max_conv_out: usize,
+}
+
+/// Reusable, zero-allocation-per-step execution session for a compiled `.ene` v1.0 model.
+pub struct EneSession<B: EneBackend> {
+    backend: B,
+    plan: Arc<CompiledPlan>,
+    arena: AlignedBuf<f32>,
+    state_bank: AlignedBuf<f32>,
+    ring_heads: Vec<usize>,
     // Preallocated scratch buffers ensuring `step()` performs zero heap allocations.
     q_a_buf: Vec<i8>,
     q_a_i16_buf: Vec<i16>,
@@ -310,10 +326,6 @@ pub struct EneSession<B: EneBackend> {
     res_copy_buf: Vec<f32>,
     im2col_buf: Vec<f32>,
     conv_out_buf: Vec<f32>,
-    // Retained for `LstmStepFused` Wr metadata access without extra nesting.
-    lstm_wr_metas: Vec<GemmMeta>,
-    // Optional branch-major execution plan for AED (`Hlstm0` -> `N*(Hlstm_i + Affine_i)` -> `SelectorAlias` -> `Sigmoid`).
-    branch_major_plan: Option<BranchMajorPlan>,
     branch_major_h0_buf: Vec<f32>,
     branch_major_cat_buf: Vec<f32>,
 }
@@ -937,14 +949,15 @@ impl<B: EneBackend> EneSession<B> {
                 OpCode::LstmStepFused => {
                     let src0 = get_tensor(&tensor_slots, op.src0, op_idx)?;
                     let dst = get_tensor(&tensor_slots, op.dst, op_idx)?;
-                    if DType::from_u8(op.quant_dtype)? != DType::I8
-                        || panel_k_step != PANEL_K_STEP_I8
-                    {
-                        return Err(RuntimeError::UnsupportedDType {
+                    let is_i16 = match DType::from_u8(op.quant_dtype)? {
+                        DType::I8 if panel_k_step == PANEL_K_STEP_I8 => false,
+                        DType::I16 if panel_k_step == PANEL_K_STEP_I16
+                            && !op.has_dnnrt_qmat() && op.epilogue_flags & EPILOGUE_GATE_GIFO == 0 => true,
+                        _ => return Err(RuntimeError::UnsupportedDType {
                             context: "LstmStepFused",
                             dtype: op.quant_dtype,
-                        });
-                    }
+                        }),
+                    };
                     let gates_tid = u16::try_from(op.param1).map_err(|_| {
                         RuntimeError::InvalidTensorId {
                             op_index: op_idx,
@@ -1002,28 +1015,21 @@ impl<B: EneBackend> EneSession<B> {
                     let wr_w_off = read_u64_le(ab, aoff, op_idx, "wr_weight_off")?;
                     let wr_m_off = read_u64_le(ab, wr_m_ptr_off, op_idx, "wr_meta_off")?;
 
-                    let (wx_start, wx_len) = stage_packed_i8(
-                        wb,
-                        op.weight_off,
-                        n_gates,
-                        inp_d,
-                        panel_nr,
-                        PANEL_K_STEP_I8,
-                        op_idx,
-                        &mut weights_i8,
-                        &mut weight_i8_cursor,
-                    )?;
-                    let (wr_start, wr_len) = stage_packed_i8(
-                        wb,
-                        wr_w_off,
-                        n_gates,
-                        h_dim,
-                        panel_nr,
-                        PANEL_K_STEP_I8,
-                        op_idx,
-                        &mut weights_i8,
-                        &mut weight_i8_cursor,
-                    )?;
+                    let mut stage = |offset, width| {
+                        if is_i16 {
+                            stage_packed_i16(
+                                wb, offset, n_gates, width, panel_nr, panel_k_step, op_idx,
+                                &mut weights_i16, &mut weight_i16_cursor,
+                            )
+                        } else {
+                            stage_packed_i8(
+                                wb, offset, n_gates, width, panel_nr, panel_k_step, op_idx,
+                                &mut weights_i8, &mut weight_i8_cursor,
+                            )
+                        }
+                    };
+                    let (wx_start, wx_len) = stage(op.weight_off, inp_d)?;
+                    let (wr_start, wr_len) = stage(wr_w_off, h_dim)?;
                     let (wx_meta, wr_meta) = if op.has_dnnrt_qmat() {
                         (
                             GemmMeta::Dnnrt(read_dnnrt_meta(wb, op.meta_off, n_gates, panel_nr, op_idx)?),
@@ -1038,7 +1044,11 @@ impl<B: EneBackend> EneSession<B> {
                     };
                     lstm_wr_metas.push(wr_meta);
 
-                    max_q_a = max_q_a.max(inp_d).max(h_dim);
+                    if is_i16 {
+                        max_q_a_i16 = max_q_a_i16.max(inp_d).max(h_dim);
+                    } else {
+                        max_q_a = max_q_a.max(inp_d).max(h_dim);
+                    }
                     max_lstm_n = max_lstm_n.max(n_gates);
                     ops.push(CompiledOp::LstmStepFused {
                         src0,
@@ -1049,6 +1059,7 @@ impl<B: EneBackend> EneSession<B> {
                         inp_d,
                         n_gates,
                         gifo_order: op.epilogue_flags & EPILOGUE_GATE_GIFO != 0,
+                        is_i16,
                         wx_start,
                         wx_len,
                         wx_meta,
@@ -1224,19 +1235,9 @@ impl<B: EneBackend> EneSession<B> {
         debug_assert_eq!(weight_i8_cursor, weights_i8.len());
         debug_assert_eq!(weight_i16_cursor, weights_i16.len());
 
-        let arena_f32_len = (header.peak_arena_bytes as usize).div_ceil(4);
-        let state_f32_len = (header.state_bank_bytes as usize).div_ceil(4);
-        let ring_heads = vec![0usize; state_slots.len()];
-
         let branch_major_plan =
             detect_branch_major_plan(&inputs, &outputs, &ops, &state_slots, &header);
-        let (h0_buf_len, cat_buf_len) = match &branch_major_plan {
-            Some(p) => (p.max_batch_t * p.h0_dim, p.max_batch_t * p.cat_dim),
-            None => (0, 0),
-        };
-
-        let mut session = Self {
-            backend,
+        let plan = Arc::new(CompiledPlan {
             header,
             metadata_json,
             metadata,
@@ -1244,33 +1245,59 @@ impl<B: EneBackend> EneSession<B> {
             state_slots,
             weights_i8,
             weights_i16,
-            arena: AlignedBuf::zeroed(arena_f32_len),
-            state_bank: AlignedBuf::zeroed(state_f32_len),
-            ring_heads,
             inputs,
             outputs,
             ops,
-            q_a_buf: vec![0i8; max_q_a],
-            q_a_i16_buf: vec![0i16; max_q_a_i16],
+            lstm_wr_metas,
+            branch_major_plan,
+            max_q_a,
+            max_q_a_i16,
+            max_m,
+            max_lstm_n,
+            max_res_copy,
+            max_im2col,
+            max_conv_out,
+        });
+        Ok(Self::instantiate(plan, backend))
+    }
+
+    pub(crate) fn fresh_session(&self) -> Self
+    where
+        B: Clone,
+    {
+        Self::instantiate(Arc::clone(&self.plan), self.backend.clone())
+    }
+
+    fn instantiate(plan: Arc<CompiledPlan>, backend: B) -> Self {
+        let (h0_buf_len, cat_buf_len) = match &plan.branch_major_plan {
+            Some(p) => (p.max_batch_t * p.h0_dim, p.max_batch_t * p.cat_dim),
+            None => (0, 0),
+        };
+        let mut session = Self {
+            backend,
+            arena: AlignedBuf::zeroed((plan.header.peak_arena_bytes as usize).div_ceil(4)),
+            state_bank: AlignedBuf::zeroed((plan.header.state_bank_bytes as usize).div_ceil(4)),
+            ring_heads: vec![0; plan.state_slots.len()],
+            q_a_buf: vec![0i8; plan.max_q_a],
+            q_a_i16_buf: vec![0i16; plan.max_q_a_i16],
             cpunk_params_buf: vec![
                 CpunkQuantParams {
                     scale: 1.0,
                     zp: 0,
                     sum_a: 0,
                 };
-                max_m
+                plan.max_m
             ],
-            lstm_gx_buf: vec![0.0_f32; max_lstm_n],
-            res_copy_buf: vec![0.0_f32; max_res_copy],
-            im2col_buf: vec![0.0_f32; max_im2col],
-            conv_out_buf: vec![0.0_f32; max_conv_out],
-            lstm_wr_metas,
-            branch_major_plan,
+            lstm_gx_buf: vec![0.0_f32; plan.max_lstm_n],
+            res_copy_buf: vec![0.0_f32; plan.max_res_copy],
+            im2col_buf: vec![0.0_f32; plan.max_im2col],
+            conv_out_buf: vec![0.0_f32; plan.max_conv_out],
             branch_major_h0_buf: vec![0.0_f32; h0_buf_len],
             branch_major_cat_buf: vec![0.0_f32; cat_buf_len],
+            plan,
         };
-        session.reset_state();
-        Ok(session)
+        session.restore_primed_states();
+        session
     }
 
     #[inline]
@@ -1285,67 +1312,67 @@ impl<B: EneBackend> EneSession<B> {
 
     #[inline]
     pub fn header(&self) -> &EneHeader {
-        &self.header
+        &self.plan.header
     }
 
     #[inline]
     pub fn metadata_json(&self) -> Option<&str> {
-        self.metadata_json.as_deref()
+        self.plan.metadata_json.as_deref()
     }
 
     #[inline]
     pub fn metadata(&self) -> Option<&JsonValue> {
-        self.metadata.as_ref()
+        self.plan.metadata.as_ref()
     }
 
     #[inline]
     pub fn input_count(&self) -> usize {
-        self.inputs.len()
+        self.plan.inputs.len()
     }
 
     #[inline]
     pub fn output_count(&self) -> usize {
-        self.outputs.len()
+        self.plan.outputs.len()
     }
 
     #[inline]
     pub fn input_len(&self, idx: usize) -> usize {
-        self.inputs[idx].slot.len
+        self.plan.inputs[idx].slot.len
     }
 
     #[inline]
     pub fn output_len(&self, idx: usize) -> usize {
-        self.outputs[idx].slot.len
+        self.plan.outputs[idx].slot.len
     }
 
     #[inline]
     pub fn input_entry(&self, idx: usize) -> &IoEntry {
-        &self.inputs[idx].entry
+        &self.plan.inputs[idx].entry
     }
 
     #[inline]
     pub fn output_entry(&self, idx: usize) -> &IoEntry {
-        &self.outputs[idx].entry
+        &self.plan.outputs[idx].entry
     }
 
     #[inline]
     pub fn input_tensor_id(&self, idx: usize) -> usize {
-        self.inputs[idx].tensor_id
+        self.plan.inputs[idx].tensor_id
     }
 
     #[inline]
     pub fn output_tensor_id(&self, idx: usize) -> usize {
-        self.outputs[idx].tensor_id
+        self.plan.outputs[idx].tensor_id
     }
 
     #[inline]
     pub fn arena_bytes(&self) -> usize {
-        self.header.peak_arena_bytes as usize
+        self.plan.header.peak_arena_bytes as usize
     }
 
     #[inline]
     pub fn state_bank_bytes(&self) -> usize {
-        self.header.state_bank_bytes as usize
+        self.plan.header.state_bank_bytes as usize
     }
 
     #[inline]
@@ -1363,8 +1390,12 @@ impl<B: EneBackend> EneSession<B> {
         self.arena.zero_fill();
         self.state_bank.zero_fill();
         self.ring_heads.fill(0);
-        let init_blob = &self.primed_state_init;
-        for st in &self.state_slots {
+        self.restore_primed_states();
+    }
+
+    fn restore_primed_states(&mut self) {
+        let init_blob = &self.plan.primed_state_init;
+        for st in &self.plan.state_slots {
             if st.init_blob_offset != NO_INIT_BLOB {
                 let start_b = st.init_blob_offset as usize;
                 let end_b = start_b.saturating_add(st.byte_len);
@@ -1381,19 +1412,19 @@ impl<B: EneBackend> EneSession<B> {
     /// Returns the output tensor slice for output index `idx` populated by the most recent `step()`.
     #[inline]
     pub fn output(&self, idx: usize) -> &[f32] {
-        let slot = self.outputs[idx].slot;
+        let slot = self.plan.outputs[idx].slot;
         &self.arena[slot.range()]
     }
 
     /// Executes one streaming step with **zero heap allocations**.
     pub fn step(&mut self, inputs: &[&[f32]]) -> Result<(), RuntimeError> {
-        if inputs.len() != self.inputs.len() {
+        if inputs.len() != self.plan.inputs.len() {
             return Err(RuntimeError::InputCountMismatch {
-                expected: self.inputs.len(),
+                expected: self.plan.inputs.len(),
                 actual: inputs.len(),
             });
         }
-        for (i, (binding, &src)) in self.inputs.iter().zip(inputs.iter()).enumerate() {
+        for (i, (binding, &src)) in self.plan.inputs.iter().zip(inputs.iter()).enumerate() {
             if src.len() != binding.slot.len {
                 return Err(RuntimeError::InputLenMismatch {
                     index: i,
@@ -1405,8 +1436,8 @@ impl<B: EneBackend> EneSession<B> {
         }
 
         let backend = &self.backend;
-        let weights = &self.weights_i8;
-        let weights_i16 = &self.weights_i16;
+        let weights = &self.plan.weights_i8;
+        let weights_i16 = &self.plan.weights_i16;
         let arena = self.arena.as_mut_slice();
         let state_bank = self.state_bank.as_mut_slice();
         let ring_heads = &mut self.ring_heads;
@@ -1419,7 +1450,7 @@ impl<B: EneBackend> EneSession<B> {
         let conv_out_buf = &mut self.conv_out_buf;
         let mut lstm_idx = 0usize;
 
-        for op in &self.ops {
+        for op in &self.plan.ops {
             match op {
                 CompiledOp::GlobalNorm {
                     src0,
@@ -1459,7 +1490,7 @@ impl<B: EneBackend> EneSession<B> {
                     relu,
                     kernel,
                 } => {
-                    let st = &self.state_slots[*state_slot];
+                    let st = &self.plan.state_slots[*state_slot];
                     let state_slice = &mut state_bank[st.range()];
                     let head = &mut ring_heads[*state_slot];
                     if src0.start == dst.start {
@@ -1683,7 +1714,7 @@ impl<B: EneBackend> EneSession<B> {
                     {
                         src_s
                     } else {
-                        let st_opt = state_slot.map(|sid| &mut state_bank[self.state_slots[sid].range()]);
+                        let st_opt = state_slot.map(|sid| &mut state_bank[self.plan.state_slots[sid].range()]);
                         im2col_nchw_streaming(
                             st_opt,
                             src_s,
@@ -1843,19 +1874,41 @@ impl<B: EneBackend> EneSession<B> {
                     inp_d,
                     n_gates,
                     gifo_order,
+                    is_i16,
                     wx_start,
                     wx_len,
                     wx_meta,
                     wr_start,
                     wr_len,
                 } => {
-                    let wr_meta = &self.lstm_wr_metas[lstm_idx];
+                    let wr_meta = &self.plan.lstm_wr_metas[lstm_idx];
                     lstm_idx += 1;
-                    let h_range = self.state_slots[*h_slot].range();
-                    let c_range = self.state_slots[*c_slot].range();
+                    let h_range = self.plan.state_slots[*h_slot].range();
+                    let c_range = self.plan.state_slots[*c_slot].range();
                     let (h_state, c_state) = slice_pair_mut(state_bank, h_range, c_range);
                     let gx = &mut lstm_gx_buf[..*n_gates];
 
+                    if *is_i16 {
+                        // Reuse the existing K8 backend for both gate projections.
+                        let mut project = |x: &[f32], w: &[i16], meta: &GemmMeta,
+                                           residual: Option<&[f32]>, out: &mut [f32]| {
+                            let GemmMeta::Cpunk(cm) = meta else { unreachable!() };
+                            let q = &mut q_a_i16_buf[..x.len()];
+                            let params = backend.quantize_cpunk_i16(x, q);
+                            backend.gemm_cpunk_i16_nr4_k8(
+                                1, *n_gates, x.len(), q, &[params], w, &cm.w_s, &cm.w_zp,
+                                &cm.w_sums, Some(&cm.bias), residual, false, out,
+                            );
+                        };
+                        project(&arena[src0.range()], &weights_i16[*wx_start..*wx_start + *wx_len],
+                                wx_meta, None, gx);
+                        let gates = &mut arena[gates_scratch.start..gates_scratch.start + *n_gates];
+                        project(h_state, &weights_i16[*wr_start..*wr_start + *wr_len],
+                                wr_meta, Some(gx), gates);
+                        onnx_lstm_gates_iofc_f32(gates, c_state, h_state);
+                        arena[dst.range()].copy_from_slice(h_state);
+                        continue;
+                    }
                     exec_lstm_wx(
                         backend,
                         &arena[src0.range()],
@@ -2010,7 +2063,7 @@ impl<B: EneBackend> EneSession<B> {
     /// (`Hlstm0` stem -> `N * (LstmStepFused -> AffineF32)` -> `SelectorAlias` -> `Sigmoid`).
     #[inline]
     pub fn is_branch_major(&self) -> bool {
-        self.branch_major_plan.is_some()
+        self.plan.branch_major_plan.is_some()
     }
 
     /// Executes `batch_t` streaming frames using branch-major scheduling when supported
@@ -2024,21 +2077,21 @@ impl<B: EneBackend> EneSession<B> {
         batch_t: usize,
         outputs_flat: &mut [f32],
     ) -> Result<(), RuntimeError> {
-        if self.inputs.len() != 1 {
+        if self.plan.inputs.len() != 1 {
             return Err(RuntimeError::InputCountMismatch {
                 expected: 1,
-                actual: self.inputs.len(),
+                actual: self.plan.inputs.len(),
             });
         }
-        if self.outputs.len() != 1 {
+        if self.plan.outputs.len() != 1 {
             return Err(RuntimeError::ShapeMismatch {
                 context: "step_batch_branch_major output count",
                 expected: 1,
-                actual: self.outputs.len(),
+                actual: self.plan.outputs.len(),
             });
         }
-        let in_len = self.inputs[0].slot.len;
-        let out_len = self.outputs[0].slot.len;
+        let in_len = self.plan.inputs[0].slot.len;
+        let out_len = self.plan.outputs[0].slot.len;
         let expected_in = batch_t
             .checked_mul(in_len)
             .ok_or(RuntimeError::ArithmeticOverflow {
@@ -2069,7 +2122,7 @@ impl<B: EneBackend> EneSession<B> {
             return Ok(());
         }
 
-        if self.branch_major_plan.is_none() || batch_t <= 1 {
+        if self.plan.branch_major_plan.is_none() || batch_t <= 1 {
             for t in 0..batch_t {
                 let in_t = &inputs_flat[t * in_len..(t + 1) * in_len];
                 self.step(&[in_t])?;
@@ -2079,14 +2132,15 @@ impl<B: EneBackend> EneSession<B> {
         }
 
         let plan = self
+            .plan
             .branch_major_plan
             .as_ref()
             .expect("checked branch_major_plan is_some");
         let backend = &self.backend;
-        let weights = &self.weights_i8;
-        let ops = &self.ops;
-        let state_slots = &self.state_slots;
-        let lstm_wr_metas = &self.lstm_wr_metas;
+        let weights = &self.plan.weights_i8;
+        let ops = &self.plan.ops;
+        let state_slots = &self.plan.state_slots;
+        let lstm_wr_metas = &self.plan.lstm_wr_metas;
         let arena = self.arena.as_mut_slice();
         let state_bank = self.state_bank.as_mut_slice();
         let q_a_buf = &mut self.q_a_buf;
@@ -2256,9 +2310,9 @@ impl<B: EneBackend> EneSession<B> {
 
         // Keep session input/output arena slots consistent with the final frame processed.
         let last = batch_t - 1;
-        arena[self.inputs[0].slot.range()]
+        arena[self.plan.inputs[0].slot.range()]
             .copy_from_slice(&inputs_flat[last * in_len..(last + 1) * in_len]);
-        arena[self.outputs[0].slot.range()]
+        arena[self.plan.outputs[0].slot.range()]
             .copy_from_slice(&outputs_flat[last * out_len..(last + 1) * out_len]);
         Ok(())
     }
@@ -2294,6 +2348,7 @@ fn detect_branch_major_plan(
             dst,
             h_slot,
             c_slot,
+            is_i16: false,
             ..
         } if src0.start == inp_slot.start && src0.len == inp_slot.len => (*dst, *h_slot, *c_slot),
         _ => return None,
@@ -2328,6 +2383,7 @@ fn detect_branch_major_plan(
                 dst,
                 h_slot,
                 c_slot,
+                is_i16: false,
                 ..
             } if src0.start == h0_slot.start && src0.len == h0_slot.len => {
                 push_disjoint_state(&mut used_state_ranges, *h_slot)?;
@@ -2981,41 +3037,32 @@ fn compute_staged_weights(
                 let inp_d = op.k as usize;
                 let h_dim = op.param0 as usize;
                 let n_pad = checked_align_up_op(n_gates, panel_nr, op_idx, "lstm n_pad")?;
-                let inp_pad =
-                    checked_align_up_op(inp_d, panel_k_step, op_idx, "staged_weight inp_pad")?;
-                let wx_len = checked_mul(n_pad, inp_pad, op_idx, "staged_weight wx")?;
-                let wx_start_b =
-                    u64_to_usize_checked(op.weight_off, wb.len(), op_idx, "wx weight_off")?;
-                let wx_end_b = checked_add(wx_start_b, wx_len, op_idx, "staged_weight wx end_b")?;
-                if wx_end_b > wb.len() {
-                    return Err(RuntimeError::InvalidOffset {
-                        op_index: op_idx,
-                        field: "wx weight_off",
-                        offset: op.weight_off,
-                        len: wb.len(),
-                    });
-                }
-                c_i8 = checked_align_up_op(c_i8, 64, op_idx, "staged_weight wx align")?;
-                c_i8 = checked_add(c_i8, wx_len, op_idx, "staged_weight wx cursor")?;
-
-                let h_pad =
-                    checked_align_up_op(h_dim, panel_k_step, op_idx, "staged_weight h_pad")?;
-                let wr_len = checked_mul(n_pad, h_pad, op_idx, "staged_weight wr")?;
+                let (cursor, bytes) = match DType::from_u8(op.quant_dtype)? {
+                    DType::I8 => (&mut c_i8, 1),
+                    DType::I16 => (&mut c_i16, 2),
+                    _ => return Err(RuntimeError::UnsupportedDType {
+                        context: "LstmStepFused",
+                        dtype: op.quant_dtype,
+                    }),
+                };
                 let aoff = u64_to_usize_checked(op.aux_off, ab.len(), op_idx, "lstm aux_off")?;
-                let wr_w_off = read_u64_le(ab, aoff, op_idx, "wr_weight_off")?;
-                let wr_start_b =
-                    u64_to_usize_checked(wr_w_off, wb.len(), op_idx, "wr weight_off")?;
-                let wr_end_b = checked_add(wr_start_b, wr_len, op_idx, "staged_weight wr end_b")?;
-                if wr_end_b > wb.len() {
-                    return Err(RuntimeError::InvalidOffset {
-                        op_index: op_idx,
-                        field: "wr weight_off",
-                        offset: wr_w_off,
-                        len: wb.len(),
-                    });
+                let wr_off = read_u64_le(ab, aoff, op_idx, "wr_weight_off")?;
+                for (width, offset, field) in [
+                    (inp_d, op.weight_off, "wx weight_off"),
+                    (h_dim, wr_off, "wr weight_off"),
+                ] {
+                    let padded = checked_align_up_op(width, panel_k_step, op_idx, field)?;
+                    let elems = checked_mul(n_pad, padded, op_idx, field)?;
+                    let size = checked_mul(elems, bytes, op_idx, field)?;
+                    let start = u64_to_usize_checked(offset, wb.len(), op_idx, field)?;
+                    if checked_add(start, size, op_idx, field)? > wb.len() {
+                        return Err(RuntimeError::InvalidOffset {
+                            op_index: op_idx, field, offset, len: wb.len(),
+                        });
+                    }
+                    let aligned = checked_align_up_op(*cursor, 64 / bytes, op_idx, field)?;
+                    *cursor = checked_add(aligned, elems, op_idx, field)?;
                 }
-                c_i8 = checked_align_up_op(c_i8, 64, op_idx, "staged_weight wr align")?;
-                c_i8 = checked_add(c_i8, wr_len, op_idx, "staged_weight wr cursor")?;
             }
             _ => {}
         }

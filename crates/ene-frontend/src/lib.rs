@@ -41,7 +41,7 @@ impl Default for SharedAudioFrontEnd {
 }
 
 impl SharedAudioFrontEnd {
-    /// Creates a new shared front-end configured with exact `libpryon.so` parameters.
+    /// Creates a new shared front-end configured with parameters.
     /// By default emits raw log-Mel energies for both `64`-bin and `20`-bin outputs; call
     /// [`set_aed_cmn_enabled`](Self::set_aed_cmn_enabled) to apply decaying CMN to the 20-bin output.
     pub fn new() -> Self {
@@ -76,6 +76,16 @@ impl SharedAudioFrontEnd {
         self.cmn_20.reset();
     }
 
+    /// Clear audio and derived features without rebuilding the FFT or filter banks.
+    pub fn reset_signal(&mut self) {
+        self.reset_cmn();
+        self.pcm_f32_buf.fill(0.0);
+        self.windowed_buf.fill(0.0);
+        self.re_buf.fill(0.0);
+        self.im_buf.fill(0.0);
+        self.power_buf.fill(0.0);
+    }
+
     /// Returns a reference to the 20-bin decaying CMN state.
     pub fn cmn_state(&self) -> &CmnState<AED_NUM_BINS> {
         &self.cmn_20
@@ -99,13 +109,30 @@ impl SharedAudioFrontEnd {
         out_64: &mut [f32; ODYSSEY_NUM_BINS],
         out_20: &mut [f32; AED_NUM_BINS],
     ) {
+        self.preprocess_i16(frame_400);
+        self.project_shared(Some(out_64), Some(out_20));
+    }
+
+    /// Project only the speech bank when no AED consumes this tap.
+    pub fn process_speech_i16(&mut self, frame: &[i16], out: &mut [f32; ODYSSEY_NUM_BINS]) {
+        self.preprocess_i16(frame);
+        self.project_shared(Some(out), None);
+    }
+
+    /// Project only the AED bank when no speech detector consumes this tap.
+    pub fn process_aed_i16(&mut self, frame: &[i16], out: &mut [f32; AED_NUM_BINS]) {
+        self.preprocess_i16(frame);
+        self.project_shared(None, Some(out));
+    }
+
+    #[inline]
+    fn preprocess_i16(&mut self, frame_400: &[i16]) {
         assert_eq!(frame_400.len(), FRAME_LEN);
         for (dst, &sample) in self.pcm_f32_buf.iter_mut().zip(frame_400.iter()) {
-            // Exact int16-scale PCM required by stock Odyssey/ALEXA/AED (`docs/01` §3.2).
+            // Exact int16-scale PCM required by stock Odyssey/ALEXA/AED.
             *dst = sample as f32;
         }
         lfbe::preprocess_frame_int16_scale(&self.pcm_f32_buf, &self.window, &mut self.windowed_buf);
-        self.project_shared(out_64, out_20);
     }
 
     /// Processes a 400-sample `f32` frame already scaled to `[-32768.0, 32767.0]`
@@ -118,14 +145,14 @@ impl SharedAudioFrontEnd {
     ) {
         assert_eq!(frame_400.len(), FRAME_LEN);
         lfbe::preprocess_frame_int16_scale(frame_400, &self.window, &mut self.windowed_buf);
-        self.project_shared(out_64, out_20);
+        self.project_shared(Some(out_64), Some(out_20));
     }
 
     #[inline]
     fn project_shared(
         &mut self,
-        out_64: &mut [f32; ODYSSEY_NUM_BINS],
-        out_20: &mut [f32; AED_NUM_BINS],
+        out_64: Option<&mut [f32; ODYSSEY_NUM_BINS]>,
+        out_20: Option<&mut [f32; AED_NUM_BINS]>,
     ) {
         self.fft.compute_power_spectrum(
             &self.windowed_buf,
@@ -133,12 +160,14 @@ impl SharedAudioFrontEnd {
             &mut self.im_buf,
             &mut self.power_buf,
         );
-        self.fbank_64
-            .project_log(&self.power_buf, self.log_floor, out_64);
-        self.fbank_20
-            .project_log(&self.power_buf, self.log_floor, out_20);
-        if self.aed_cmn_enabled {
-            self.cmn_20.apply_inplace(out_20);
+        if let Some(out) = out_64 {
+            self.fbank_64.project_log(&self.power_buf, self.log_floor, out);
+        }
+        if let Some(out) = out_20 {
+            self.fbank_20.project_log(&self.power_buf, self.log_floor, out);
+            if self.aed_cmn_enabled {
+                self.cmn_20.apply_inplace(out);
+            }
         }
     }
 }
@@ -257,6 +286,9 @@ mod tests {
         fe.process_frame_f32(&frame_f32, &mut o64_b, &mut o20_b);
         assert_eq!(o64_a, o64_b);
         assert_eq!(o20_a, o20_b);
+        let mut speech = [0.0; ODYSSEY_NUM_BINS];
+        fe.process_speech_i16(&frame_i16, &mut speech);
+        assert_eq!(speech, o64_a);
 
         // Peak bin near 1000 Hz should have high int16-scale log power (> 10.0, matching BatchNorm mean ~10.04).
         let max_64 = o64_a.iter().copied().fold(f32::NEG_INFINITY, f32::max);

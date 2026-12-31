@@ -1,5 +1,5 @@
 //! Kaldi/Pryon-compatible LFBE filterbanks, Povey window, `cmvn.6khz.mat` parser,
-//! and decaying CMN state matching `libpryon.so` (`docs/01-rea-libpryon-and-runners.md` §3).
+//! and decaying CMN state matching `libpryon.so`.
 
 use core::f32::consts::PI;
 
@@ -11,9 +11,9 @@ pub const SAMPLE_RATE: f32 = 16_000.0;
 pub const FRAME_LEN: usize = 400;
 /// Frame hop / shift (`10 ms @ 16 kHz`).
 pub const FRAME_SHIFT: usize = 160;
-/// Pre-emphasis coefficient (`1 - 1/32`, `libpryon.so 0x008095b4`, `0x00868a98`).
+/// Pre-emphasis coefficient.
 pub const PREEMPH_COEFF: f32 = 0.96875;
-/// Povey window exponent (`libpryon.so 0x018419ec`, `0x0184d7c8`).
+/// Povey window exponent.
 pub const POVEY_EXPONENT: f32 = 0.85;
 
 /// Odyssey / ALEXA / standalone COMPUTER filterbank settings.
@@ -29,7 +29,7 @@ pub const AED_HIGH_HZ: f32 = 6_000.0;
 /// Default log-energy floor (`FLT_EPSILON`, matching Kaldi `ApplyFloor`).
 pub const DEFAULT_LOG_FLOOR: f32 = f32::EPSILON;
 
-/// Kaldi Mel scale (`libpryon.so 0x00cfa810`): `1127 * ln(1 + f / 700)`.
+/// Kaldi Mel scale: `1127 * ln(1 + f / 700)`.
 #[inline]
 pub fn mel_scale_kaldi(freq_hz: f32) -> f32 {
     1127.0_f32 * (1.0_f32 + freq_hz / 700.0_f32).ln()
@@ -201,6 +201,19 @@ impl<const BINS: usize> CmnState<BINS> {
             }
         }
         self.count = next_count;
+    }
+
+    /// Subtracts the current running mean from `feat` WITHOUT updating `mean` or `count`.
+    /// When `count == 0` (cold start before any non-silent frame), zeroes `feat` so digital-zero
+    /// `ln(FLT_EPSILON)` frames do not inject extreme negative values or poison `mean`.
+    pub fn apply_inplace_frozen(&self, feat: &mut [f32; BINS]) {
+        if self.count == 0 {
+            feat.fill(0.0);
+        } else {
+            for (m, x) in self.mean.iter().zip(feat.iter_mut()) {
+                *x -= *m;
+            }
+        }
     }
 }
 

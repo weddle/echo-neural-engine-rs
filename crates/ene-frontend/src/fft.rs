@@ -1,5 +1,5 @@
 //! Precomputed zero-allocation radix-2 Cooley-Tukey 512-point FFT and
-//! Kaldi `ComputePowerSpectrum` (`libpryon.so 0x00cf9400`).
+//! Kaldi `ComputePowerSpectrum`.
 
 use core::f32::consts::PI;
 
@@ -57,40 +57,36 @@ impl Radix2Fft512 {
             }
         }
 
-        // Iterative decimation-in-time butterflies.
+        self.butterflies(re, im);
+    }
+
+    fn butterflies(&self, re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
         let mut len = 2usize;
         while len <= FFT_SIZE {
             let half = len / 2;
             let stride = FFT_SIZE / len;
-            let mut base = 0usize;
-            while base < FFT_SIZE {
+            for (r, i) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+                let (ur, vr) = r.split_at_mut(half);
+                let (ui, vi) = i.split_at_mut(half);
                 for j in 0..half {
                     let tw = j * stride;
                     let wr = self.cos_twiddle[tw];
                     let wi = self.sin_twiddle[tw];
 
-                    let u_idx = base + j;
-                    let v_idx = u_idx + half;
-                    let vr = re[v_idx];
-                    let vi = im[v_idx];
-                    let tr = wr * vr - wi * vi;
-                    let ti = wr * vi + wi * vr;
-
-                    let ur = re[u_idx];
-                    let ui = im[u_idx];
-                    re[u_idx] = ur + tr;
-                    im[u_idx] = ui + ti;
-                    re[v_idx] = ur - tr;
-                    im[v_idx] = ui - ti;
+                    let tr = wr * vr[j] - wi * vi[j];
+                    let ti = wr * vi[j] + wi * vr[j];
+                    vr[j] = ur[j] - tr;
+                    vi[j] = ui[j] - ti;
+                    ur[j] += tr;
+                    ui[j] += ti;
                 }
-                base += len;
             }
             len <<= 1;
         }
     }
 
     /// Computes the Kaldi real-FFT power spectrum (`|X[k]|^2`, no `sqrt`), matching
-    /// `libpryon.so` `kaldi::ComputePowerSpectrum` (`0x00cf9400`):
+    /// `libpryon.so` `kaldi::ComputePowerSpectrum`:
     /// - `power[0] = X_re[0]^2` (DC)
     /// - `power[k] = X_re[k]^2 + X_im[k]^2` for `k = 1..255`
     /// - `power[256] = X_re[256]^2` (Nyquist)
@@ -101,9 +97,12 @@ impl Radix2Fft512 {
         im_scratch: &mut [f32; FFT_SIZE],
         power_out: &mut [f32; POWER_SPECTRUM_BINS],
     ) {
-        re_scratch.copy_from_slice(windowed_512);
+        // Fuse the input copy with bit reversal. Imaginary zeros need no permutation.
+        for (dst, &src) in re_scratch.iter_mut().zip(&self.bitrev) {
+            *dst = windowed_512[src as usize];
+        }
         im_scratch.fill(0.0);
-        self.forward_in_place(re_scratch, im_scratch);
+        self.butterflies(re_scratch, im_scratch);
 
         power_out[0] = re_scratch[0] * re_scratch[0];
         for k in 1..(FFT_SIZE / 2) {

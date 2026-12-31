@@ -1,14 +1,16 @@
 //! Pluggable zero-dependency inference kernels for `echo-neural-engine`.
 //!
-//! Supports exact `libpryon.so` `CPUNK` `[0, 127]` `HybridGemm` and Pryon `dnnrt`
+//! Supports `CPUNK` `[0, 127]` `HybridGemm` and Pryon `dnnrt`
 //! `pryon_i8` (`[0, 129]` shifted `-65`) quantized arithmetic across `ScalarRefBackend`,
 //! `Armv7NeonA53Backend`, and `Aarch64NeonBackend`.
 
 pub mod scalar;
 
-// Note: `armv7_neon` uses NEON `asm!` unconditionally and requires compiling with
-// `-C target-cpu=cortex-a53` (or `-C target-feature=+neon`), as configured in `.cargo/config.toml`.
-#[cfg(all(target_arch = "arm", target_abi = "eabihf"))]
+// Note: `armv7_neon` uses stable NEON `core::arch::asm!` unconditionally and is enabled via
+// the explicit `armv7-neon` Cargo feature on ARMv7 hard-float targets (never `cfg(target_feature
+// = "neon")`, which stable `rustc` never sets on 32-bit `arm`). Plain ARMv7 without the feature
+// and all non-ARM targets safely compile `ScalarRefBackend` (or `Aarch64NeonBackend` on aarch64).
+#[cfg(all(feature = "armv7-neon", target_arch = "arm", target_abi = "eabihf"))]
 pub mod armv7_neon;
 
 #[cfg(target_arch = "aarch64")]
@@ -16,12 +18,83 @@ pub mod aarch64_neon;
 
 pub use scalar::{scalar_gemm_i16_i32_nr4_k8, scalar_gemm_i32_nr4_k16, ScalarRefBackend};
 
-/// ARMv7 NEON Cortex-A53 backend (requires `-C target-cpu=cortex-a53` / `+neon`).
-#[cfg(all(target_arch = "arm", target_abi = "eabihf"))]
+/// ARMv7 NEON Cortex-A53 backend (enabled via Cargo feature `armv7-neon` on `arm` `eabihf`).
+#[cfg(all(feature = "armv7-neon", target_arch = "arm", target_abi = "eabihf"))]
 pub use armv7_neon::{neon_gemm_i16_i32_nr4_k8, neon_gemm_i32_nr4_k16, Armv7NeonA53Backend};
 
 #[cfg(target_arch = "aarch64")]
 pub use aarch64_neon::Aarch64NeonBackend;
+
+/// Single-source-of-truth default kernel backend type for the current target & Cargo features.
+#[cfg(all(feature = "armv7-neon", target_arch = "arm", target_abi = "eabihf"))]
+pub type DefaultBackend = Armv7NeonA53Backend;
+/// Single-source-of-truth default kernel backend type for the current target & Cargo features.
+#[cfg(target_arch = "aarch64")]
+pub type DefaultBackend = Aarch64NeonBackend;
+/// Single-source-of-truth default kernel backend type for the current target & Cargo features.
+#[cfg(not(any(
+    all(feature = "armv7-neon", target_arch = "arm", target_abi = "eabihf"),
+    target_arch = "aarch64"
+)))]
+pub type DefaultBackend = ScalarRefBackend;
+
+/// Active default kernel backend name (`"armv7-neon-a53"`, `"aarch64-neon"`, or `"scalar-ref"`).
+#[cfg(all(feature = "armv7-neon", target_arch = "arm", target_abi = "eabihf"))]
+pub const ACTIVE_BACKEND_NAME: &str = "armv7-neon-a53";
+/// Active default kernel backend name (`"armv7-neon-a53"`, `"aarch64-neon"`, or `"scalar-ref"`).
+#[cfg(target_arch = "aarch64")]
+pub const ACTIVE_BACKEND_NAME: &str = "aarch64-neon";
+/// Active default kernel backend name (`"armv7-neon-a53"`, `"aarch64-neon"`, or `"scalar-ref"`).
+#[cfg(not(any(
+    all(feature = "armv7-neon", target_arch = "arm", target_abi = "eabihf"),
+    target_arch = "aarch64"
+)))]
+pub const ACTIVE_BACKEND_NAME: &str = "scalar-ref";
+
+/// Static NUL-terminated active default kernel backend name for C ABI exports.
+#[cfg(all(feature = "armv7-neon", target_arch = "arm", target_abi = "eabihf"))]
+pub const ACTIVE_BACKEND_NAME_CSTR: &core::ffi::CStr = c"armv7-neon-a53";
+/// Static NUL-terminated active default kernel backend name for C ABI exports.
+#[cfg(target_arch = "aarch64")]
+pub const ACTIVE_BACKEND_NAME_CSTR: &core::ffi::CStr = c"aarch64-neon";
+/// Static NUL-terminated active default kernel backend name for C ABI exports.
+#[cfg(not(any(
+    all(feature = "armv7-neon", target_arch = "arm", target_abi = "eabihf"),
+    target_arch = "aarch64"
+)))]
+pub const ACTIVE_BACKEND_NAME_CSTR: &core::ffi::CStr = c"scalar-ref";
+
+/// Returns the active default kernel backend name (`ACTIVE_BACKEND_NAME`).
+#[inline]
+pub fn active_backend_name() -> &'static str {
+    ACTIVE_BACKEND_NAME
+}
+
+/// Returns the static NUL-terminated active default kernel backend name for C ABI callers.
+#[inline]
+pub fn active_backend_name_cstr() -> &'static core::ffi::CStr {
+    ACTIVE_BACKEND_NAME_CSTR
+}
+
+/// Constructs a concrete zero-sized [`DefaultBackend`] value for the current target & features.
+#[inline]
+pub const fn default_backend_instance() -> DefaultBackend {
+    #[cfg(all(feature = "armv7-neon", target_arch = "arm", target_abi = "eabihf"))]
+    {
+        Armv7NeonA53Backend
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        Aarch64NeonBackend
+    }
+    #[cfg(not(any(
+        all(feature = "armv7-neon", target_arch = "arm", target_abi = "eabihf"),
+        target_arch = "aarch64"
+    )))]
+    {
+        ScalarRefBackend
+    }
+}
 
 /// Output-channel panel width (`NR = 4`).
 pub const PANEL_NR: usize = 4;
@@ -53,15 +126,15 @@ pub struct PryonI8QuantParams {
 pub trait EneBackend: Send + Sync {
     fn name(&self) -> &'static str;
 
-    /// Quantizes `x` using exact `libpryon.so` (`0x01a42bb4`) `[0, 127]` dynamic quantization.
+    /// Quantizes `x` using `[0, 127]` dynamic quantization.
     /// Each output byte in `q_out` holds a value in `0..=127` (sign bit 0).
     fn quantize_cpunk_u8_0_127(&self, x: &[f32], q_out: &mut [i8]) -> CpunkQuantParams;
 
-    /// Quantizes `x` using exact `libpryon.so` (`0x01a42ffc`, `0x01a4d878`) `[-32768, 32767]`
+    /// Quantizes `x` using `[-32768, 32767]`
     /// dynamic quantization with `max_q_span = floor(46340 / sqrt(K)) - 1`.
     fn quantize_cpunk_i16(&self, x: &[f32], q_out: &mut [i16]) -> CpunkQuantParams;
 
-    /// Quantizes `x` using exact `dnnrt` (`0x00d9f960`) `pryon_i8` (`[0, 129]`) dynamic quantization,
+    /// Quantizes `x` using exact `dnnrt` `pryon_i8` (`[0, 129]`) dynamic quantization,
     /// storing shifted signed values `q_i8 = q_u8 - 65` in `[-65, +64]`.
     fn quantize_pryon_i8_shifted(&self, x: &[f32], q_out: &mut [i8]) -> PryonI8QuantParams;
 
@@ -151,20 +224,9 @@ pub trait EneBackend: Send + Sync {
     fn lstm_gates_kaldi_f32(&self, gates: &[f32], c_state: &mut [f32], h_state: &mut [f32]);
 }
 
-/// Returns the fastest compiled backend for the current target architecture.
+/// Returns the fastest compiled backend for the current target architecture & Cargo features.
 pub fn default_backend() -> Box<dyn EneBackend> {
-    #[cfg(all(target_arch = "arm", target_abi = "eabihf"))]
-    {
-        return Box::new(Armv7NeonA53Backend::new());
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        return Box::new(Aarch64NeonBackend::new());
-    }
-    #[cfg(not(any(all(target_arch = "arm", target_abi = "eabihf"), target_arch = "aarch64")))]
-    {
-        Box::new(ScalarRefBackend::new())
-    }
+    Box::new(default_backend_instance())
 }
 
 #[cfg(test)]
@@ -271,7 +333,7 @@ mod tests {
             let bias = rand_f32_vec(&mut seed, n, -0.5, 0.5);
             let acc_in = rand_f32_vec(&mut seed, n, -1.0, 1.0);
 
-            // Direct u8 reference (docs/01 §5.1).
+            // Direct u8 reference.
             let (mut xmin, mut xmax, mut xsum) = (x[0], x[0], 0.0_f32);
             for &v in &x {
                 xmin = xmin.min(v);
@@ -419,7 +481,29 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_arch = "arm", target_abi = "eabihf"))]
+    #[test]
+    fn active_backend_identity_matches_default_backend() {
+        let inst = default_backend_instance();
+        let boxed = default_backend();
+        assert_eq!(inst.name(), ACTIVE_BACKEND_NAME);
+        assert_eq!(boxed.name(), ACTIVE_BACKEND_NAME);
+        assert_eq!(active_backend_name(), ACTIVE_BACKEND_NAME);
+        assert_eq!(
+            active_backend_name_cstr().to_str().unwrap(),
+            ACTIVE_BACKEND_NAME
+        );
+        #[cfg(all(feature = "armv7-neon", target_arch = "arm", target_abi = "eabihf"))]
+        assert_eq!(ACTIVE_BACKEND_NAME, "armv7-neon-a53");
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(ACTIVE_BACKEND_NAME, "aarch64-neon");
+        #[cfg(not(any(
+            all(feature = "armv7-neon", target_arch = "arm", target_abi = "eabihf"),
+            target_arch = "aarch64"
+        )))]
+        assert_eq!(ACTIVE_BACKEND_NAME, "scalar-ref");
+    }
+
+    #[cfg(all(feature = "armv7-neon", target_arch = "arm", target_abi = "eabihf"))]
     #[test]
     fn armv7_neon_matches_scalar_bit_exact() {
         assert_eq!(default_backend().name(), "armv7-neon-a53");
@@ -592,7 +676,7 @@ mod tests {
         assert!(acc_n.iter().all(|&v| v == 64 * 127 * -128));
     }
 
-    #[cfg(all(target_arch = "arm", target_abi = "eabihf"))]
+    #[cfg(all(feature = "armv7-neon", target_arch = "arm", target_abi = "eabihf"))]
     #[test]
     fn armv7_neon_i16_matches_scalar_bit_exact() {
         fn pack_nr4_k8_local(w: &[i16], rows: usize, cols: usize) -> Vec<i16> {

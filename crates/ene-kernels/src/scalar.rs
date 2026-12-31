@@ -7,7 +7,7 @@ use crate::{
 
 const KC_I16_BLOCKS: usize = KC_I16_TILE / PANEL_K_STEP_I16;
 
-/// Exact `CPUNK::DynamicQuantizeLinear` parameter computation (`libpryon.so 0x01a42bb4` / `0x01a42ffc`).
+/// Exact `CPUNK::DynamicQuantizeLinear` parameter computation.
 #[inline]
 fn compute_cpunk_params_bounds(xmin: f32, xmax: f32, k: usize, b_lo: f32, b_hi: f32) -> (f32, i32) {
     let range = xmax - xmin;
@@ -29,13 +29,13 @@ fn compute_cpunk_params_bounds(xmin: f32, xmax: f32, k: usize, b_lo: f32, b_hi: 
     }
 }
 
-/// Exact `CPUNK::DynamicQuantizeLinear` `[0, 127]` parameter computation (`libpryon.so 0x01a42bb4`).
+/// Exact `CPUNK::DynamicQuantizeLinear` `[0, 127]` parameter computation.
 #[inline]
 pub(crate) fn compute_cpunk_params(xmin: f32, xmax: f32, k: usize) -> (f32, i32) {
     compute_cpunk_params_bounds(xmin, xmax, k, 0.0_f32, 127.0_f32)
 }
 
-/// Exact `CPUNK::DynamicQuantizeLinear` `[-32768, 32767]` parameter computation (`libpryon.so 0x01a42ffc`).
+/// Exact `CPUNK::DynamicQuantizeLinear` `[-32768, 32767]` parameter computation.
 #[inline]
 pub(crate) fn compute_cpunk_params_i16(xmin: f32, xmax: f32, k: usize) -> (f32, i32) {
     compute_cpunk_params_bounds(xmin, xmax, k, -32768.0_f32, 32767.0_f32)
@@ -55,7 +55,7 @@ pub(crate) fn quantize_cpunk_i16_scalar_elem(v: f32, inv_s: f32, zp: i32) -> i32
     (r + zp as i64).clamp(-32768, 32767) as i32
 }
 
-/// Shared `CPUNK` `f32` dequantization epilogue matching `libpryon.so` (`0x01a46580`).
+/// Shared `CPUNK` `f32` dequantization epilogue matching `libpryon.so`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cpunk_epilogue(
@@ -248,7 +248,7 @@ pub fn scalar_gemm_i16_i32_nr4_k8(
     }
 }
 
-/// Portable scalar reference backend implementing the exact `libpryon.so` specifications.
+/// Portable scalar reference backend implementing the specifications.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScalarRefBackend;
 

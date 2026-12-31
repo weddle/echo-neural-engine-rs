@@ -1,0 +1,21 @@
+[package]
+name = "ene-cabi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Stable C ABI (v1.0/v1.1) for Echo Neural Engine streaming wake, native Stop, paired-render suppression, and optional AED."
+
+[lib]
+name = "ene_cabi"
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = []
+armv7-neon = ["ene-kernels/armv7-neon", "ene-runtime/armv7-neon"]
+
+[dependencies]
+ene-format = { path = "../ene-format" }
+ene-kernels = { path = "../ene-kernels" }
+ene-frontend = { path = "../ene-frontend" }
+ene-runtime = { path = "../ene-runtime" }

@@ -5,8 +5,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod compat;
 pub mod pack;
 
+pub use compat::{
+    diagnose_plan_bytes, validate_plan_compatibility, PlanCompatibility, PlanDiagnostic,
+    UnsupportedFormatKind,
+};
 pub use pack::{
     align_up, checked_align_up, compute_row_sums_i16_i32, compute_row_sums_i32, pack_i16_nr4_k8,
     pack_i8_nr4_k16, packed_i16_len, packed_i8_len, pad_k16, pad_k8, pad_nr4, pad_to,
@@ -147,7 +152,7 @@ impl fmt::Display for EneError {
 
 impl std::error::Error for EneError {}
 
-/// Section types carried in the `ENE1` section table (`docs/03` §5.2).
+/// Section types carried in the `ENE1` section table.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SectionKind {
@@ -241,7 +246,7 @@ impl StateSlotKind {
     }
 }
 
-/// Supported operator opcodes matching `tools/ene_format.py` and `docs/03` §5.3 verbatim.
+/// Supported operator opcodes.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpCode {
@@ -731,7 +736,7 @@ impl OpDesc {
     }
 }
 
-/// 16-byte input/output table record matching `tools/ene_format.py` (`<IBBH4H`).
+/// 16-byte input/output table record (`<IBBH4H`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IoEntry {
@@ -1065,8 +1070,7 @@ impl<'a> EneFile<'a> {
                             });
                         }
                     }
-                    // In canonical ENE1 v1.0 (`tools/pack_ene.py` `add_packed_nemort_gemm_weights` /
-                    // `add_packed_dnnrt_weights`), `meta_off` is stored 64-byte aligned in WeightBlob.
+                    // In canonical ENE1 v1.0, `meta_off` is stored 64-byte aligned in WeightBlob.
                     if op.meta_off != NO_OFFSET {
                         if weight_len == 0 || op.meta_off >= weight_len as u64 {
                             return Err(EneError::WeightOffsetOutOfBounds {
@@ -1244,6 +1248,11 @@ impl<'a> EneFile<'a> {
             out.push(IoEntry::from_le_bytes(chunk)?);
         }
         Ok(out)
+    }
+
+    /// Validates that this parsed `ENE1` plan is compatible with the current portable runtime.
+    pub fn validate_compatibility(&self) -> Result<PlanCompatibility, PlanDiagnostic> {
+        validate_plan_compatibility(self)
     }
 }
 
@@ -1825,5 +1834,63 @@ mod tests {
                 assert_eq!(sums[r], expected);
             }
         }
+    }
+
+    #[test]
+    fn diagnose_plan_bytes_accepts_valid_ene1_and_classifies_unsupported_formats() {
+        let valid = sample_builder().build().unwrap();
+        let compat = diagnose_plan_bytes(&valid).expect("valid ENE1 must pass compatibility");
+        assert!(compat.is_i8_packed());
+        assert!(!compat.is_i16_packed());
+        assert_eq!(compat.version_major, 1);
+        assert_eq!(compat.version_minor, 0);
+        assert_eq!(compat.input_count, 1);
+        assert_eq!(compat.op_count, 2);
+        assert!(compat.has_metadata_json);
+
+        // Incompatible panel geometry inside valid ENE1 container.
+        let mut bad_panel = sample_builder();
+        bad_panel.panel_nr = 8;
+        let bad_panel_bytes = bad_panel.build().unwrap();
+        let diag = diagnose_plan_bytes(&bad_panel_bytes).unwrap_err();
+        assert_eq!(diag.kind, UnsupportedFormatKind::IncompatibleEnePlan);
+
+        // Unsupported formats receive explicit, actionable diagnostics.
+        assert_eq!(
+            diagnose_plan_bytes(&[]).unwrap_err().kind,
+            UnsupportedFormatKind::TruncatedOrEmpty
+        );
+        assert_eq!(
+            diagnose_plan_bytes(&[0x1F, 0x8B, 0x08, 0x00, 0x00]).unwrap_err().kind,
+            UnsupportedFormatKind::GzipCompressedModel
+        );
+        assert_eq!(
+            diagnose_plan_bytes(b"\x1c\x00\x00\x00TFL3\x00\x00\x00\x00").unwrap_err().kind,
+            UnsupportedFormatKind::TfliteFlatBuffer
+        );
+        assert_eq!(
+            diagnose_plan_bytes(b"\x00B<Nnet>").unwrap_err().kind,
+            UnsupportedFormatKind::KaldiOrNeMoDnn
+        );
+        assert_eq!(
+            diagnose_plan_bytes(b"  <Nnet> <AffineTransform>").unwrap_err().kind,
+            UnsupportedFormatKind::KaldiOrNeMoDnn
+        );
+        assert_eq!(
+            diagnose_plan_bytes(&[0xD6, 0xFD, 0x02, 0x7E, 0x00, 0x00]).unwrap_err().kind,
+            UnsupportedFormatKind::FiniteStateGraph
+        );
+        assert_eq!(
+            diagnose_plan_bytes(b"  {\"schema_version\": 1}").unwrap_err().kind,
+            UnsupportedFormatKind::JsonConfigOrManifest
+        );
+        assert_eq!(
+            diagnose_plan_bytes(b"\x08\x07\x12\x07pytorch\x3a\x07ai.onnx").unwrap_err().kind,
+            UnsupportedFormatKind::RawOnnxModel
+        );
+        assert_eq!(
+            diagnose_plan_bytes(b"NOPE1234").unwrap_err().kind,
+            UnsupportedFormatKind::UnknownBinary
+        );
     }
 }

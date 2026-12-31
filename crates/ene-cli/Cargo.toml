@@ -10,6 +10,10 @@ description = "Zero-dependency CLI runner, inspector, benchmark, and end-to-end 
 name = "ene-cli"
 path = "src/main.rs"
 
+[features]
+default = []
+armv7-neon = ["ene-kernels/armv7-neon", "ene-runtime/armv7-neon"]
+
 [dependencies]
 ene-format = { path = "../ene-format" }
 ene-kernels = { path = "../ene-kernels" }

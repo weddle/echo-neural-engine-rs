@@ -1,4 +1,4 @@
-//! Odyssey multi-wake-word streaming pipeline and exact Pryon post-processor (`docs/01` §4).
+//! Odyssey multi-wake-word streaming pipeline and Pryon post-processor.
 
 use std::collections::VecDeque;
 
@@ -17,35 +17,35 @@ pub const ODYSSEY_EMB_DIM: usize = 100;
 /// Dimension of `msww/posteriors` output head.
 pub const ODYSSEY_MSWW_CLASSES: usize = 15;
 
-/// `PROMPT` mode DVAD accept threshold (`ntt_prompt/dvad.cfg.json`, `docs/05` §3.4).
+/// `PROMPT` mode DVAD accept threshold.
 pub const DVAD_ACCEPT_THRESHOLD_PROMPT: f32 = 0.38;
-/// `CONVERSATION` / `VISUAL_ATTENTION` `DVAD_PB` accept threshold (`docs/05` §3.4).
+/// `CONVERSATION` / `VISUAL_ATTENTION` `DVAD_PB` accept threshold.
 pub const DVAD_ACCEPT_THRESHOLD_PB: f32 = 0.67;
-/// `DVAD_PB_SCD_TTS` playback accept threshold (`docs/05` §3.4).
+/// `DVAD_PB_SCD_TTS` playback accept threshold.
 pub const DVAD_ACCEPT_THRESHOLD_PB_SCD_TTS: f32 = 0.53;
-/// `DVAD_SOS` speech threshold (`ntt_conv/dvad_sos.cfg.json`, `docs/05` §3.4).
+/// `DVAD_SOS` speech threshold.
 pub const DVAD_SOS_THRESHOLD: f32 = 0.38;
-/// Maximum retained DVAD span history in ms (`160` frames @ 10 ms, `docs/05` §3.3).
+/// Maximum retained DVAD span history in ms.
 pub const DVAD_MAX_HISTORY_MSEC: i64 = 1600;
-/// DVAD alignment window length in 10 ms frames (`ntt.cfg.json`, `docs/05` §3.1).
+/// DVAD alignment window length in 10 ms frames.
 pub const DVAD_WINDOW_FRAMES: u32 = 100;
 
 /// Dimension of `sid/embeddings` output vector (`r2_sid.streaming.fixed.int8.onnx`).
 pub const SID_DIM: usize = 64;
-/// Rescaled cosine similarity threshold for `NO_TTS` (`raw = 0.50`, `docs/05` §4.4).
+/// Rescaled cosine similarity threshold for `NO_TTS`.
 pub const SID_NO_TTS_THRESHOLD: f32 = 0.75;
-/// Rescaled cosine similarity threshold for `SCD` (`raw = 0.268`, `docs/05` §4.4).
+/// Rescaled cosine similarity threshold for `SCD`.
 pub const SID_SCD_THRESHOLD: f32 = 0.634;
-/// Frame embedding history ring buffer capacity (`scd_processor.cfg.json`, `docs/05` §4.1).
+/// Frame embedding history ring buffer capacity.
 pub const SID_RING_CAPACITY: usize = 100;
-/// Maximum live WW profiles in `ScdProcessor` (`docs/05` §4.1).
+/// Maximum live WW profiles in `ScdProcessor`.
 pub const SID_MAX_PROFILES: usize = 3;
-/// Maximum WW profile age in ms (`120 s` = `12_000` frames @ 10 ms, `docs/05` §4.1).
+/// Maximum WW profile age in ms.
 pub const SID_PROFILE_MAX_AGE_MSEC: i64 = 120_000;
 /// Single-frame WW extraction offset from `ww_start_frame` in ms (`70` frames @ 10 ms).
 pub const SID_SOS_OFFSET_MSEC: i64 = 700;
 
-/// Decoded keyword or start-of-speech alignment on the 10 ms upsampled frame grid (`docs/05` §2.2).
+/// Decoded keyword or start-of-speech alignment on the 10 ms upsampled frame grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeywordAlignment {
     pub start_frame: i64,
@@ -56,7 +56,7 @@ pub struct KeywordAlignment {
     pub status: u32,
 }
 
-/// Exact `libpryon.so` `PredictedIndexCalculator` (`0x00c8bc60..0x00c8c0ac`, `docs/05` §2.2).
+/// `PredictedIndexCalculator`.
 #[derive(Clone, Copy, Debug)]
 pub struct PredictedIndexCalculator {
     pub window_frames: u32,
@@ -147,7 +147,7 @@ impl PredictedIndexCalculator {
             clamped.max(start_norm)
         };
 
-        // Matches ARM vnmls.f32 (W * norm - W) + trunc-toward-zero to i64 (`0x00b73148`).
+        // Matches ARM vnmls.f32 (W * norm - W) + trunc-toward-zero to i64.
         let start_off = (w_f32 * start_norm - w_f32) as i64;
         let start_frame = current_frame
             .checked_add(start_off)
@@ -178,7 +178,7 @@ impl PredictedIndexCalculator {
     }
 }
 
-/// Configuration for [`DvadTracker`] (`AcceptSpanTracker` + `dvad/sos`, `docs/05` §3.3).
+/// Configuration for [`DvadTracker`].
 #[derive(Clone, Copy, Debug)]
 pub struct DvadConfig {
     pub accept_threshold: f32,
@@ -216,7 +216,7 @@ pub struct DvadSpan {
     pub peak_score: f32,
 }
 
-/// Snapshot of DVAD state produced on one step (`docs/05` §3).
+/// Snapshot of DVAD state produced on one step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DvadState {
     pub frame_idx: i64,
@@ -233,7 +233,7 @@ pub struct DvadState {
     pub span_closed: bool,
 }
 
-/// Exact `libpryon.so` `AcceptSpanTracker` + `dvad/sos` decoder (`0x00b76b1c..0x00b79e3a`).
+/// `AcceptSpanTracker` + `dvad/sos` decoder.
 #[derive(Clone, Debug)]
 pub struct DvadTracker {
     config: DvadConfig,
@@ -255,7 +255,7 @@ impl Default for DvadTracker {
 
 impl DvadTracker {
     /// Creates a new `DvadTracker`. Asserts `unaccept_threshold <= accept_threshold` matching
-    /// `libpryon.so` (`0x00b7a2ca`).
+    /// `libpryon.so`.
     pub fn new(config: DvadConfig) -> Self {
         assert!(
             config.unaccept_threshold <= config.accept_threshold,
@@ -402,7 +402,7 @@ impl DvadTracker {
     }
 }
 
-/// Exact `libpryon.so` `l2_normalize` (`0x01861d68..0x01861db2`): accumulates sum-of-squares and
+/// `l2_normalize`: accumulates sum-of-squares and
 /// divides in `f64`, leaving zero/non-finite/empty vectors unchanged.
 pub fn l2_normalize_f64(v: &mut [f32]) {
     if v.is_empty() {
@@ -422,7 +422,7 @@ pub fn l2_normalize_f64(v: &mut [f32]) {
     }
 }
 
-/// Exact `libpryon.so` rescaled cosine similarity (`0x01861db4..0x01861e1c`): expects unit-length
+/// rescaled cosine similarity: expects unit-length
 /// inputs, computes `f32` dot product, and maps `[-1, 1]` -> `[0, 1]` via `(1.0 + dot) * 0.5`.
 #[inline]
 pub fn cosine_similarity_rescaled(query_unit: &[f32], profile_unit: &[f32]) -> f32 {
@@ -434,7 +434,7 @@ pub fn cosine_similarity_rescaled(query_unit: &[f32], profile_unit: &[f32]) -> f
     1.0_f32 + (-0.5_f32) * (1.0_f32 - dot)
 }
 
-/// Applies `sid_scaling_factor` after [`cosine_similarity_rescaled`] (`0x00b8ed36`).
+/// Applies `sid_scaling_factor` after [`cosine_similarity_rescaled`].
 #[inline]
 pub fn cosine_similarity_rescaled_scaled(
     query_unit: &[f32],
@@ -461,7 +461,7 @@ pub struct SidMatch {
     pub is_match: bool,
 }
 
-/// Exact `libpryon.so` `ScdProcessor` (`0x00b8c9d0..0x00b8d5f6`, `docs/05` §4.3):
+/// `ScdProcessor`:
 /// 100-frame embedding ring buffer, single-frame extraction at `ww_start_frame + 70` (700 ms),
 /// up to 3 live profiles with `120 s` expiry, `f64` L2 norm, and rescaled cosine scoring.
 #[derive(Clone, Debug)]
@@ -546,7 +546,7 @@ impl SidMatcher {
     }
 
     /// Extracts and `f64`-L2-normalizes the single frame embedding at `ww_start_frame + 70` (700 ms).
-    /// Does NOT mean-pool across the wake-word window (`docs/05` §4.3).
+    /// Does NOT mean-pool across the wake-word window.
     pub fn extract_ww_profile(&self, ww_start_frame: i64) -> Option<(i64, [f32; SID_DIM])> {
         let target = ww_start_frame.saturating_add(self.sos_offset_frames);
         let idx = self.ring.partition_point(|&(f, _)| f < target);
@@ -632,7 +632,7 @@ impl SidMatcher {
     }
 }
 
-/// `pryon::ExponentialDecaySmoother` (`libpryon.so 0x00c4df40`).
+/// `pryon::ExponentialDecaySmoother`.
 #[derive(Clone, Debug)]
 pub struct ExponentialDecaySmoother {
     decay: f32,
@@ -724,7 +724,7 @@ impl ScoreHistory {
     }
 }
 
-/// `pryon::WeightedGeometricAverageAggregator` (`libpryon.so 0x00c4654c`).
+/// `pryon::WeightedGeometricAverageAggregator`.
 #[derive(Clone, Debug)]
 pub struct WeightedGeometricAverageAggregator {
     weights: Vec<f32>,
@@ -778,7 +778,7 @@ pub struct SpotterComponentConfig {
     pub weight: f32,
 }
 
-/// Configuration for one Odyssey wake-word / command spotter (`docs/01` §4.1).
+/// Configuration for one Odyssey wake-word / command spotter.
 #[derive(Clone, Debug)]
 pub struct SpotterConfig {
     pub name: String,
@@ -1168,7 +1168,7 @@ pub struct OdysseyPipeline<B: EneBackend> {
     client_state: SpotterClientState,
     machine_state: WakeMachineState,
     awake_timeout_frames: usize,
-    awake_remaining: usize,
+    awake_deadline_hop: Option<u64>,
     cooldown_frames: usize,
     step_index: u64,
     // 10 ms PCM ring accumulator for hop-160 / window-400 framing.
@@ -1310,7 +1310,7 @@ impl<B: EneBackend + Clone> OdysseyPipeline<B> {
             client_state: SpotterClientState::default(),
             machine_state: WakeMachineState::Sleep,
             awake_timeout_frames,
-            awake_remaining: 0,
+            awake_deadline_hop: None,
             cooldown_frames: 0,
             step_index: 0,
             pcm_buf: Vec::with_capacity(FRAME_LEN * 2),
@@ -1391,7 +1391,7 @@ impl<B: EneBackend + Clone> OdysseyPipeline<B> {
             sp.reset();
         }
         self.machine_state = WakeMachineState::Sleep;
-        self.awake_remaining = 0;
+        self.awake_deadline_hop = None;
         self.step_index = 0;
         self.pcm_buf.clear();
         self.lfbe_frames_filled = 0;
@@ -1536,18 +1536,19 @@ impl<B: EneBackend + Clone> OdysseyPipeline<B> {
             None
         };
 
-        // Tick awake timeout before processing new events.
+        // Advance 10 ms hop clock and take timeout edge BEFORE evaluating detections.
+        let decision_hop = (step_index + 1) * ODYSSEY_FRAMES_PER_STEP as u64;
         if self.machine_state == WakeMachineState::Awake {
-            if self.awake_remaining > 0 {
-                self.awake_remaining -= 1;
-            }
-            if self.awake_remaining == 0 {
-                self.machine_state = WakeMachineState::Sleep;
+            if let Some(deadline) = self.awake_deadline_hop {
+                if decision_hop >= deadline {
+                    self.machine_state = WakeMachineState::Sleep;
+                    self.awake_deadline_hop = None;
+                }
             }
         }
 
         // Snapshot machine_state before evaluating spotters so a wake word cannot enable STOP
-        // on the exact same 80 ms step (BUG-3).
+        // on the exact same step (BUG-3).
         let prev_state = self.machine_state;
         let mut spotter_scores = Vec::with_capacity(self.spotters.len());
         let mut detections = Vec::new();
@@ -1578,10 +1579,11 @@ impl<B: EneBackend + Clone> OdysseyPipeline<B> {
         }
         if saw_stop {
             self.machine_state = WakeMachineState::Sleep;
-            self.awake_remaining = 0;
+            self.awake_deadline_hop = None;
         } else if saw_wake {
             self.machine_state = WakeMachineState::Awake;
-            self.awake_remaining = self.awake_timeout_frames;
+            self.awake_deadline_hop = (self.awake_timeout_frames > 0)
+                .then_some(decision_hop.saturating_add(self.awake_timeout_frames as u64));
         }
 
         self.step_index += 1;

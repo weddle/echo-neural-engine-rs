@@ -1,5 +1,5 @@
 //! Acoustic Event Detection (`aed_qmlp`) streaming pipeline and exact `libpryon.so`
-//! post-processors (`docs/01` §2.2, `docs/05` §1).
+//! post-processors.
 
 use std::collections::VecDeque;
 
@@ -12,18 +12,18 @@ use crate::session::{EneSession, RuntimeError};
 /// Number of AED Guard classes output by `model_gcmvn.cpu.v1.q.mlp`.
 pub const AED_NUM_CLASSES: usize = 12;
 
-/// `humanPresence` signed `int16` energy gate threshold (`AED.json`, `docs/05` §1.3A).
+/// `humanPresence` signed `int16` energy gate threshold.
 pub const AED_ENERGY_THRESHOLD_HUMAN_PRESENCE: f32 = 108.0;
-/// Default signed `int16` energy gate threshold for non-`humanPresence` classes (`docs/05` §1.3A).
+/// Default signed `int16` energy gate threshold for non-`humanPresence` classes.
 pub const AED_ENERGY_THRESHOLD_DEFAULT: f32 = 82.0;
 /// Sentinel energy threshold disabling a class (impossible signed `int16` abs value).
 pub const AED_ENERGY_THRESHOLD_DISABLED: f32 = 32768.0;
-/// Default v1 `AcousticEventDetector` reset period in milliseconds (`docs/05` §1.3A).
+/// Default v1 `AcousticEventDetector` reset period in milliseconds.
 pub const AED_RESET_INTERVAL_MSEC_V1: u64 = 9980;
 /// Default v1 `AcousticEventDetector` reset period in 10 ms frames (`9980 / 10 = 998`).
 pub const AED_RESET_INTERVAL_FRAMES_V1: u64 = 998;
 
-/// Repeat-pattern parameters for AED v2 `aed_type: "immediate"` events (`docs/05` §1.3C).
+/// Repeat-pattern parameters for AED v2 `aed_type: "immediate"` events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AedRepeatConfig {
     /// Minimum silent gap between consecutive events (`cooldown_period_msec / frame_shift_msec`).
@@ -62,7 +62,7 @@ impl AedRepeatConfig {
     }
 }
 
-/// Metadata for one AED output class (`docs/05` §1.3A).
+/// Metadata for one AED output class.
 #[derive(Clone, Debug)]
 pub struct AedClassInfo {
     pub index: usize,
@@ -75,7 +75,7 @@ pub struct AedClassInfo {
     pub repeat: Option<AedRepeatConfig>,
 }
 
-/// Decision returned by [`decide_regular`] matching `AcousticEventDetector` (`0x009c0a90`).
+/// Decision returned by [`decide_regular`] matching `AcousticEventDetector`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AedRegularDecision {
     pub detected: bool,
@@ -104,7 +104,22 @@ pub struct AedResult {
     pub max_energy_level: i16,
 }
 
-/// Stock 12-class names, thresholds, and energy gates matching `AED.json` (`docs/05` §1.3A).
+/// Fixed-size, zero-allocation summary produced after stepping `AedPipeline` on the audio hot path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AedFrameSummary {
+    pub frame_index: u64,
+    pub probs: [f32; AED_NUM_CLASSES],
+    pub max_probs: [f32; AED_NUM_CLASSES],
+    pub confidences: [f32; AED_NUM_CLASSES],
+    /// Bitmask of class indices (`0..AED_NUM_CLASSES`) that emitted a regular detection.
+    pub detected_mask: u32,
+    /// Bitmask of class indices (`0..AED_NUM_CLASSES`) that emitted a near-miss.
+    pub near_miss_mask: u32,
+    pub interval_reset: bool,
+    pub max_energy_level: i16,
+}
+
+/// Stock 12-class names, thresholds, and energy gates matching `AED.json`.
 pub fn default_aed_classes() -> Vec<AedClassInfo> {
     const DEFAULTS: &[(usize, &str, f32, f32, f32)] = &[
         (0, "humanPresence", 0.79, 0.6, AED_ENERGY_THRESHOLD_HUMAN_PRESENCE),
@@ -137,7 +152,7 @@ pub fn default_aed_classes() -> Vec<AedClassInfo> {
         .collect()
 }
 
-/// Exact `libpryon.so` signed `int16` energy gate update (`0x009c0470..0x009c050a`).
+/// signed `int16` energy gate update.
 ///
 /// Replicates ARM `sxth; eor asr #15; sub asr #15; sxth` via [`i16::wrapping_abs`]:
 /// `-32768i16` wraps back to `-32768i16` before converting to `f32` and comparing against
@@ -162,7 +177,7 @@ pub fn update_energy_gate(
     }
 }
 
-/// Exact `libpryon.so` regular AED event decision (`0x009c0a90..0x009c0b16`).
+/// regular AED event decision.
 #[inline]
 pub fn decide_regular(cls: &AedClassInfo, score: f32, energy_samples: u32) -> AedRegularDecision {
     if !score.is_finite() {
@@ -200,7 +215,7 @@ pub fn decide_regular(cls: &AedClassInfo, score: f32, energy_samples: u32) -> Ae
     }
 }
 
-/// Exact causal trailing moving median filter matching `libpryon.so 0x00bf2b7c..0x00bf2c96`.
+/// Exact causal trailing moving median filter matching `libpryon.so`.
 pub fn causal_moving_median(scores: &[f32], k: usize) -> Vec<f32> {
     if k <= 1 {
         return scores.to_vec();
@@ -223,7 +238,7 @@ pub fn causal_moving_median(scores: &[f32], k: usize) -> Vec<f32> {
     out
 }
 
-/// Zero-allocation streaming causal trailing `k=5` median filter (`0x00bf2b7c..0x00bf2c96`).
+/// Zero-allocation streaming causal trailing `k=5` median filter.
 #[derive(Clone, Debug)]
 pub struct CausalMedianFilter5 {
     buf: [f32; 5],
@@ -292,7 +307,7 @@ struct RepeatEvent {
     end_frame: i64,
 }
 
-/// Exact 4-state `AedRepeatPatternDetector` (`libpryon.so 0x00a3962c..0x00a39b46`) for AED v2
+/// Exact 4-state `AedRepeatPatternDetector` for AED v2
 /// immediate events (`handclap`, `knock`).
 #[derive(Clone, Debug)]
 pub struct AedRepeatPatternDetector {
@@ -361,7 +376,7 @@ impl AedRepeatPatternDetector {
         self.median.reset();
     }
 
-    /// Resets only the event sequence counters/deque (`libpryon.so 0x00a39f1c`).
+    /// Resets only the event sequence counters/deque.
     pub fn reset_sequence(&mut self) {
         self.events.clear();
         self.accept_count = 0;
@@ -382,7 +397,7 @@ impl AedRepeatPatternDetector {
         self.step_smoothed(frame_idx, smoothed, energy_ok)
     }
 
-    /// Steps the 4-state detector with an already median-filtered score (`docs/05` §1.5).
+    /// Steps the 4-state detector with an already median-filtered score.
     pub fn step_smoothed(
         &mut self,
         frame_idx: i64,
@@ -505,9 +520,47 @@ impl AedRepeatPatternDetector {
     }
 }
 
+/// Controls when regular AED detections are emitted within each `reset_interval_frames` window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AedEmissionMode {
+    /// Emit once per class immediately on the first crossing inside each reset interval (default).
+    #[default]
+    Immediate = 0,
+    /// Latch the highest-confidence crossing per class across the interval and emit only on
+    /// `interval_reset` (matches native `libpryon.so` interval-boundary reporting).
+    IntervalEnd = 1,
+}
+
+/// Explicit opt-in cold-start digital-silence guard for AED decaying CMN.
+///
+/// Exact digital zeros (`0i16`) produce `ln(FLT_EPSILON) ~= -15.94` across all 20 LFBE bins,
+/// which poisons cold-start decaying CMN if fed before acoustic audio arrives. Enabling this
+/// guard freezes CMN mean updates on guarded frames while remaining strictly opt-in (disabled
+/// by default so unmodified `libpryon.so` CMN semantics remain the baseline).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AedCmnSilenceGuard {
+    /// Freeze CMN update when mean 20-bin LFBE energy is `<= min_lfbe_mean` (default `-14.0`).
+    pub min_lfbe_mean: f32,
+    /// When PCM energy is fed, also freeze CMN update when frame peak `|sample| <= min_pcm_peak`
+    /// (default `0`, matching exact digital-zero silence).
+    pub min_pcm_peak: i16,
+}
+
+impl AedCmnSilenceGuard {
+    /// Standard opt-in digital-silence guard (`min_lfbe_mean = -14.0`, `min_pcm_peak = 0`).
+    pub const fn digital_silence_default() -> Self {
+        Self {
+            min_lfbe_mean: -14.0,
+            min_pcm_peak: 0,
+        }
+    }
+}
+
 /// Streaming AED pipeline wrapping `aed_qmlp.ene` with `CmnState<20>`, branch-major batch
-/// execution (`batch_size > 1`), signed `int16` energy gating, and `9980 ms` single-emission
-/// reset-interval tracking.
+/// execution (`batch_size > 1`), signed `int16` energy gating, `9980 ms` single-emission
+/// reset-interval tracking, optional per-class cooldowns, optional interval-end-only emission,
+/// and optional cold-start digital-silence CMN guard (all zero-alloc on the hot path).
 pub struct AedPipeline<B: EneBackend> {
     session: EneSession<B>,
     cmn: CmnState<AED_NUM_BINS>,
@@ -520,13 +573,24 @@ pub struct AedPipeline<B: EneBackend> {
     batch_filled: usize,
     batch_max: [f32; AED_NUM_CLASSES],
     last_probs: [f32; AED_NUM_CLASSES],
-    // Exact `AcousticEventDetector` energy gate & 998-frame reset-interval tracking (`docs/05` §1.4).
+    // Exact `AcousticEventDetector` energy gate & 998-frame reset-interval tracking.
     energy_counts: Vec<u32>,
     max_energy_level: i16,
+    last_frame_pcm_peak: i16,
     pcm_energy_fed: bool,
     reset_interval_frames: u64,
     interval_frames: u64,
     interval_emitted: Vec<bool>,
+    enabled_class_mask: u32,
+    // controls (zero-alloc fixed arrays; defaults preserve baseline behavior).
+    emission_mode: AedEmissionMode,
+    pending_interval_detected_mask: u32,
+    pending_interval_confidences: [f32; AED_NUM_CLASSES],
+    pending_interval_peak_probs: [f32; AED_NUM_CLASSES],
+    cooldown_frames: [u64; AED_NUM_CLASSES],
+    last_emitted_frame: [Option<u64>; AED_NUM_CLASSES],
+    cmn_silence_guard: Option<AedCmnSilenceGuard>,
+    cmn_guard_frozen_frames: u64,
 }
 
 impl<B: EneBackend> AedPipeline<B> {
@@ -582,10 +646,20 @@ impl<B: EneBackend> AedPipeline<B> {
             last_probs: [0.0_f32; AED_NUM_CLASSES],
             energy_counts: vec![0_u32; num_classes],
             max_energy_level: 0,
+            last_frame_pcm_peak: 0,
             pcm_energy_fed: false,
             reset_interval_frames: AED_RESET_INTERVAL_FRAMES_V1,
             interval_frames: 0,
             interval_emitted: vec![false; num_classes],
+            enabled_class_mask: (1u32 << AED_NUM_CLASSES) - 1,
+            emission_mode: AedEmissionMode::Immediate,
+            pending_interval_detected_mask: 0,
+            pending_interval_confidences: [0.0_f32; AED_NUM_CLASSES],
+            pending_interval_peak_probs: [0.0_f32; AED_NUM_CLASSES],
+            cooldown_frames: [0_u64; AED_NUM_CLASSES],
+            last_emitted_frame: [None; AED_NUM_CLASSES],
+            cmn_silence_guard: None,
+            cmn_guard_frozen_frames: 0,
         })
     }
 
@@ -602,6 +676,138 @@ impl<B: EneBackend> AedPipeline<B> {
     #[inline]
     pub fn classes(&self) -> &[AedClassInfo] {
         &self.classes
+    }
+
+    /// Returns the class name for an AED class index (`0..AED_NUM_CLASSES`).
+    pub fn class_name(&self, class_idx: usize) -> Option<&str> {
+        self.classes
+            .iter()
+            .find(|c| c.index == class_idx)
+            .map(|c| c.name.as_str())
+    }
+
+    /// Sets the per-class opt-in bitmask (bit `i` enables class index `i`).
+    #[inline]
+    pub fn set_enabled_class_mask(&mut self, mask: u32) {
+        self.enabled_class_mask = mask & ((1u32 << AED_NUM_CLASSES) - 1);
+    }
+
+    /// Returns the current per-class opt-in bitmask.
+    #[inline]
+    pub fn enabled_class_mask(&self) -> u32 {
+        self.enabled_class_mask
+    }
+
+    /// Configures per-class opt-in by exact class names (case-insensitive).
+    /// Fails closed if any requested class name is unknown; never silently ignores classes.
+    pub fn set_enabled_class_names(&mut self, names: &[&str]) -> Result<u32, RuntimeError> {
+        let mut mask = 0u32;
+        for &req in names {
+            let Some(cls) = self
+                .classes
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(req))
+            else {
+                return Err(RuntimeError::Pipeline(format!(
+                    "unknown AED class '{req}' (not declared in loaded AED model)"
+                )));
+            };
+            if cls.index < AED_NUM_CLASSES {
+                mask |= 1u32 << cls.index;
+            }
+        }
+        self.enabled_class_mask = mask;
+        Ok(mask)
+    }
+
+    /// Sets AED emission mode (`Immediate` default vs `IntervalEnd`).
+    #[inline]
+    pub fn set_emission_mode(&mut self, mode: AedEmissionMode) {
+        self.emission_mode = mode;
+    }
+
+    #[inline]
+    pub fn emission_mode(&self) -> AedEmissionMode {
+        self.emission_mode
+    }
+
+    /// Sets per-class re-emission cooldown in milliseconds (`10 ms` frame granularity, ceil).
+    /// Fails closed if `class_idx >= AED_NUM_CLASSES`.
+    pub fn set_class_cooldown_ms(
+        &mut self,
+        class_idx: usize,
+        cooldown_ms: u32,
+    ) -> Result<(), RuntimeError> {
+        if class_idx >= AED_NUM_CLASSES {
+            return Err(RuntimeError::Pipeline(format!(
+                "AED class index {class_idx} out of range 0..{AED_NUM_CLASSES}"
+            )));
+        }
+        self.cooldown_frames[class_idx] = (cooldown_ms as u64).div_ceil(10);
+        Ok(())
+    }
+
+    /// Sets per-class cooldown in milliseconds by exact class name (case-insensitive).
+    /// Fails closed on unknown class names.
+    pub fn set_class_cooldown_by_name_ms(
+        &mut self,
+        name: &str,
+        cooldown_ms: u32,
+    ) -> Result<usize, RuntimeError> {
+        let Some(cls) = self
+            .classes
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+        else {
+            return Err(RuntimeError::Pipeline(format!(
+                "unknown AED class '{name}' (cannot set cooldown)"
+            )));
+        };
+        let idx = cls.index;
+        self.set_class_cooldown_ms(idx, cooldown_ms)?;
+        Ok(idx)
+    }
+
+    /// Sets a uniform cooldown in milliseconds across all 12 AED classes.
+    pub fn set_all_class_cooldowns_ms(&mut self, cooldown_ms: u32) {
+        let frames = (cooldown_ms as u64).div_ceil(10);
+        self.cooldown_frames.fill(frames);
+    }
+
+    /// Returns the configured cooldown in milliseconds for `class_idx`, if valid.
+    pub fn class_cooldown_ms(&self, class_idx: usize) -> Option<u32> {
+        self.cooldown_frames
+            .get(class_idx)
+            .map(|&f| (f.saturating_mul(10)).min(u32::MAX as u64) as u32)
+    }
+
+    /// Configures the explicit opt-in cold-start digital-silence CMN floor guard (`None` = off).
+    /// Rejects non-finite `min_lfbe_mean` or negative `min_pcm_peak`.
+    pub fn set_cmn_silence_guard(
+        &mut self,
+        guard: Option<AedCmnSilenceGuard>,
+    ) -> Result<(), RuntimeError> {
+        if let Some(g) = guard {
+            if !g.min_lfbe_mean.is_finite() || g.min_pcm_peak < 0 {
+                return Err(RuntimeError::Pipeline(format!(
+                    "invalid AedCmnSilenceGuard: min_lfbe_mean={}, min_pcm_peak={}",
+                    g.min_lfbe_mean, g.min_pcm_peak
+                )));
+            }
+        }
+        self.cmn_silence_guard = guard;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn cmn_silence_guard(&self) -> Option<AedCmnSilenceGuard> {
+        self.cmn_silence_guard
+    }
+
+    /// Number of incoming frames whose CMN mean update was frozen by the opt-in silence guard.
+    #[inline]
+    pub fn cmn_guard_frozen_frames(&self) -> u64 {
+        self.cmn_guard_frozen_frames
     }
 
     #[inline]
@@ -661,9 +867,15 @@ impl<B: EneBackend> AedPipeline<B> {
         self.last_probs = [0.0_f32; AED_NUM_CLASSES];
         self.energy_counts.fill(0);
         self.max_energy_level = 0;
+        self.last_frame_pcm_peak = 0;
         self.pcm_energy_fed = false;
         self.interval_frames = 0;
         self.interval_emitted.fill(false);
+        self.pending_interval_detected_mask = 0;
+        self.pending_interval_confidences = [0.0_f32; AED_NUM_CLASSES];
+        self.pending_interval_peak_probs = [0.0_f32; AED_NUM_CLASSES];
+        self.last_emitted_frame = [None; AED_NUM_CLASSES];
+        self.cmn_guard_frozen_frames = 0;
     }
 
     /// Feeds raw `int16` PCM samples for the current frame into the exact `libpryon.so`
@@ -673,6 +885,14 @@ impl<B: EneBackend> AedPipeline<B> {
     /// callers keep working unchanged.
     pub fn push_pcm_i16_frame_energy(&mut self, pcm: &[i16]) {
         self.pcm_energy_fed = true;
+        let mut frame_peak: i16 = 0;
+        for &s in pcm {
+            let a = s.saturating_abs();
+            if a > frame_peak {
+                frame_peak = a;
+            }
+        }
+        self.last_frame_pcm_peak = frame_peak;
         update_energy_gate(
             pcm,
             &self.classes,
@@ -689,7 +909,7 @@ impl<B: EneBackend> AedPipeline<B> {
     ) -> Result<[f32; AED_NUM_CLASSES], RuntimeError> {
         let mut feat = *frame_20;
         if apply_cmn {
-            self.cmn.apply_inplace(&mut feat);
+            self.apply_cmn_with_guard(&mut feat);
         }
         self.session.step(&[&feat])?;
         let mut probs = [0.0_f32; AED_NUM_CLASSES];
@@ -698,26 +918,52 @@ impl<B: EneBackend> AedPipeline<B> {
         Ok(probs)
     }
 
-    /// Pushes one 20-bin LFBE frame respecting `skip_frame_count` and `batch_size`, buffering
-    /// `batch_size` CMN-normalized frames and executing [`EneSession::step_batch_branch_major`]
-    /// in one shot when the batch fills.
+    #[inline]
+    fn apply_cmn_with_guard(&mut self, feat: &mut [f32; AED_NUM_BINS]) {
+        if let Some(guard) = self.cmn_silence_guard {
+            let mut sum = 0.0_f32;
+            for &x in feat.iter() {
+                sum += x;
+            }
+            let mean_lfbe = sum / (AED_NUM_BINS as f32);
+            let pcm_silent = self.pcm_energy_fed && self.last_frame_pcm_peak <= guard.min_pcm_peak;
+            if mean_lfbe <= guard.min_lfbe_mean || pcm_silent {
+                self.cmn_guard_frozen_frames = self.cmn_guard_frozen_frames.saturating_add(1);
+                self.cmn.apply_inplace_frozen(feat);
+                return;
+            }
+        }
+        self.cmn.apply_inplace(feat);
+    }
+
+    #[inline]
+    fn in_cooldown(&self, class_idx: usize, frame_idx: u64) -> bool {
+        let cd = self.cooldown_frames[class_idx];
+        if cd == 0 {
+            return false;
+        }
+        self.last_emitted_frame[class_idx]
+            .is_some_and(|prev| frame_idx.saturating_sub(prev) < cd)
+    }
+
+    /// Zero-allocation hot-path equivalent of [`push_lfbe20`](Self::push_lfbe20).
     ///
-    /// Regular event decisions use the final frame posterior directly (no temporal smoothing)
-    /// and track at most one emission per class per `reset_interval_frames` (`998` frames =
-    /// `9980 ms` @ 10 ms).
-    pub fn push_lfbe20(
+    /// Respects `enabled_class_mask`, `skip_frame_count`, `batch_size`, energy gate,
+    /// `reset_interval_frames`, per-class cooldowns, `AedEmissionMode`, and optional
+    /// `AedCmnSilenceGuard` with zero heap allocations per frame.
+    pub fn push_lfbe20_zero_alloc(
         &mut self,
         frame_20: &[f32; AED_NUM_BINS],
         apply_cmn: bool,
-    ) -> Result<Option<AedResult>, RuntimeError> {
+    ) -> Result<Option<AedFrameSummary>, RuntimeError> {
         let frame_idx = self.frames_seen;
         self.frames_seen += 1;
         self.interval_frames += 1;
 
-        // Always update CMN on incoming frames when requested so running mean stays accurate.
+        // Always update CMN on incoming frames when requested (unless frozen by opt-in silence guard).
         let mut feat = *frame_20;
         if apply_cmn {
-            self.cmn.apply_inplace(&mut feat);
+            self.apply_cmn_with_guard(&mut feat);
         }
 
         let stride = self.skip_frame_count.saturating_add(1);
@@ -762,10 +1008,17 @@ impl<B: EneBackend> AedPipeline<B> {
         self.batch_max = max_probs;
         self.batch_filled = 0;
 
-        let mut detections = Vec::new();
-        let mut near_misses = Vec::new();
+        let mut detected_mask = 0u32;
+        let mut near_miss_mask = 0u32;
+        let mut confidences = [0.0_f32; AED_NUM_CLASSES];
+        let interval_reset = self.interval_frames >= self.reset_interval_frames;
+
         for (ci, cls) in self.classes.iter().enumerate() {
             if cls.index >= AED_NUM_CLASSES {
+                continue;
+            }
+            let bit = 1u32 << cls.index;
+            if (self.enabled_class_mask & bit) == 0 {
                 continue;
             }
             let score = probs[cls.index];
@@ -775,33 +1028,119 @@ impl<B: EneBackend> AedPipeline<B> {
                 cls.energy_min_samples
             };
             let decision = decide_regular(cls, score, energy_samples);
+            confidences[cls.index] = decision.confidence;
             if decision.detected {
-                if !self.interval_emitted[ci] {
-                    self.interval_emitted[ci] = true;
-                    detections.push((cls.name.clone(), decision.confidence));
+                match self.emission_mode {
+                    AedEmissionMode::Immediate => {
+                        if !self.interval_emitted[ci] && !self.in_cooldown(cls.index, frame_idx) {
+                            self.interval_emitted[ci] = true;
+                            self.last_emitted_frame[cls.index] = Some(frame_idx);
+                            detected_mask |= bit;
+                        }
+                    }
+                    AedEmissionMode::IntervalEnd => {
+                        let first_latch = (self.pending_interval_detected_mask & bit) == 0;
+                        self.pending_interval_detected_mask |= bit;
+                        if first_latch
+                            || decision.confidence > self.pending_interval_confidences[cls.index]
+                            || (decision.confidence == self.pending_interval_confidences[cls.index]
+                                && score > self.pending_interval_peak_probs[cls.index])
+                        {
+                            self.pending_interval_confidences[cls.index] = decision.confidence;
+                            self.pending_interval_peak_probs[cls.index] = score;
+                        }
+                    }
                 }
-            } else if decision.near_miss {
-                near_misses.push((cls.name.clone(), decision.confidence));
+            } else if decision.near_miss && !self.in_cooldown(cls.index, frame_idx) {
+                if self.emission_mode == AedEmissionMode::Immediate
+                    || (self.pending_interval_detected_mask & bit) == 0
+                {
+                    near_miss_mask |= bit;
+                }
+            }
+        }
+
+        if interval_reset && self.emission_mode == AedEmissionMode::IntervalEnd {
+            for c in 0..AED_NUM_CLASSES {
+                let bit = 1u32 << c;
+                if (self.pending_interval_detected_mask & bit) != 0
+                    && (self.enabled_class_mask & bit) != 0
+                {
+                    // Never overlap detected_mask and near_miss_mask or emit a spurious near-miss
+                    // when a latched detection is suppressed by cooldown.
+                    near_miss_mask &= !bit;
+                    if !self.in_cooldown(c, frame_idx) {
+                        detected_mask |= bit;
+                        confidences[c] = self.pending_interval_confidences[c];
+                        probs[c] = self.pending_interval_peak_probs[c];
+                        self.last_emitted_frame[c] = Some(frame_idx);
+                    }
+                }
             }
         }
 
         let max_energy_level = self.max_energy_level;
-        let interval_reset = self.interval_frames >= self.reset_interval_frames;
         if interval_reset {
             self.interval_frames %= self.reset_interval_frames;
             self.energy_counts.fill(0);
             self.max_energy_level = 0;
             self.interval_emitted.fill(false);
+            self.pending_interval_detected_mask = 0;
+            self.pending_interval_confidences = [0.0_f32; AED_NUM_CLASSES];
+            self.pending_interval_peak_probs = [0.0_f32; AED_NUM_CLASSES];
+            // Reset AED recurrent LSTM (h, c) state at the 9980 ms boundary matching
+            // `batch_scorer_reset_interval_msec`.
+            self.session.reset_state();
         }
 
-        Ok(Some(AedResult {
+        Ok(Some(AedFrameSummary {
             frame_index: frame_idx,
             probs,
             max_probs,
-            detections,
-            near_misses,
+            confidences,
+            detected_mask,
+            near_miss_mask,
             interval_reset,
             max_energy_level,
+        }))
+    }
+
+    /// Pushes one 20-bin LFBE frame respecting `skip_frame_count` and `batch_size`, buffering
+    /// `batch_size` CMN-normalized frames and executing [`EneSession::step_batch_branch_major`]
+    /// in one shot when the batch fills.
+    ///
+    /// Regular event decisions use the final frame posterior directly (no temporal smoothing)
+    /// and track at most one emission per class per `reset_interval_frames` (`998` frames =
+    /// `9980 ms` @ 10 ms).
+    pub fn push_lfbe20(
+        &mut self,
+        frame_20: &[f32; AED_NUM_BINS],
+        apply_cmn: bool,
+    ) -> Result<Option<AedResult>, RuntimeError> {
+        let Some(summary) = self.push_lfbe20_zero_alloc(frame_20, apply_cmn)? else {
+            return Ok(None);
+        };
+        let mut detections = Vec::new();
+        let mut near_misses = Vec::new();
+        for cls in &self.classes {
+            if cls.index >= AED_NUM_CLASSES {
+                continue;
+            }
+            let bit = 1u32 << cls.index;
+            if (summary.detected_mask & bit) != 0 {
+                detections.push((cls.name.clone(), summary.confidences[cls.index]));
+            } else if (summary.near_miss_mask & bit) != 0 {
+                near_misses.push((cls.name.clone(), summary.confidences[cls.index]));
+            }
+        }
+        Ok(Some(AedResult {
+            frame_index: summary.frame_index,
+            probs: summary.probs,
+            max_probs: summary.max_probs,
+            detections,
+            near_misses,
+            interval_reset: summary.interval_reset,
+            max_energy_level: summary.max_energy_level,
         }))
     }
 }
@@ -1272,7 +1611,7 @@ mod tests {
         assert!(!emitted[0].1.detected && emitted[0].1.near_miss);
         assert!((emitted[0].1.score - 0.85).abs() <= 1e-6);
 
-        // Single accept-level pulse (0.95) -> accept_count=1 (< min 2), nm_count=0 -> no emit (exact docs/05 §1.5).
+        // Single accept-level pulse (0.95) -> accept_count=1 (< min 2), nm_count=0 -> no emit.
         clap.reset();
         emitted.clear();
         feed(&mut clap, &mut emitted, 0, 1, 0.95, true);
@@ -1489,5 +1828,148 @@ mod tests {
         assert!(!EneSession::new(build_variant(6, true, 1, 1), ScalarRefBackend).unwrap().is_branch_major());
         assert!(!EneSession::new(build_variant(6, false, 0, 0), ScalarRefBackend).unwrap().is_branch_major());
         assert!(!EneSession::new(build_variant(6, false, 1, 2), ScalarRefBackend).unwrap().is_branch_major());
+    }
+
+    #[test]
+    fn wave5_interval_end_peak_raw_score_no_overlap_and_cooldown_suppresses_near_miss() {
+        use ene_format::{
+            ActKind, DType, EneBuilder, IoEntry, OpCode, OpDesc, TensorDesc, NO_OFFSET, NO_STATE,
+            TENSOR_FLAG_INPUT, TENSOR_FLAG_OUTPUT,
+        };
+        use ene_kernels::ScalarRefBackend;
+
+        // Build an analytical 20->12 AED plan where class 2 (glassBreak) output = sigmoid(x[0])
+        // and all other classes = sigmoid(-8.0) ~= 0.0003.
+        let mut b = EneBuilder::new();
+        b.metadata_json = Some(
+            r#"{"format":"ENE1","model_id":"aed_linear_probe","skip_frame_count_hint":0}"#
+                .to_string(),
+        );
+        b.max_batch_m = 1;
+        b.step_ms_x10 = 100;
+        b.peak_arena_bytes = 256;
+        b.tensors.push(TensorDesc {
+            id: 0,
+            arena_offset: 0,
+            byte_len: 80,
+            dims: [1, 20, 0, 0],
+            dtype: DType::F32 as u8,
+            flags: TENSOR_FLAG_INPUT,
+            reserved: 0,
+            name_hash: 1,
+            reserved2: 0,
+        });
+        b.tensors.push(TensorDesc {
+            id: 1,
+            arena_offset: 128,
+            byte_len: 48,
+            dims: [1, 12, 0, 0],
+            dtype: DType::F32 as u8,
+            flags: 0,
+            reserved: 0,
+            name_hash: 2,
+            reserved2: 0,
+        });
+        b.tensors.push(TensorDesc {
+            id: 2,
+            arena_offset: 192,
+            byte_len: 48,
+            dims: [1, 12, 0, 0],
+            dtype: DType::F32 as u8,
+            flags: TENSOR_FLAG_OUTPUT,
+            reserved: 0,
+            name_hash: 3,
+            reserved2: 0,
+        });
+        b.io_table.extend_from_slice(
+            &IoEntry { tensor_id: 0, direction: 0, rank: 2, reserved: 0, dims: [1, 20, 0, 0] }
+                .to_le_bytes(),
+        );
+        b.io_table.extend_from_slice(
+            &IoEntry { tensor_id: 2, direction: 1, rank: 2, reserved: 0, dims: [1, 12, 0, 0] }
+                .to_le_bytes(),
+        );
+        for c in 0..12usize {
+            let aff_off = b.aux_f32_blob.len() as u64;
+            for k in 0..20usize {
+                let w = if c == 2 && k == 0 { 1.0_f32 } else { 0.0_f32 };
+                b.aux_f32_blob.extend_from_slice(&w.to_le_bytes());
+            }
+            let bias = if c == 2 { 0.0_f32 } else { -8.0_f32 };
+            b.aux_f32_blob.extend_from_slice(&bias.to_le_bytes());
+            b.ops.push(OpDesc {
+                opcode: OpCode::AffineF32 as u8,
+                quant_dtype: DType::F32 as u8,
+                src0: 0,
+                dst: 1,
+                state_slot: NO_STATE,
+                m: 1,
+                k: 20,
+                n: 1,
+                aux_off: aff_off,
+                param0: c as u32,
+                ..OpDesc::default()
+            });
+        }
+        b.ops.push(OpDesc {
+            opcode: OpCode::ElementwiseAct as u8,
+            quant_dtype: DType::F32 as u8,
+            src0: 1,
+            dst: 2,
+            state_slot: NO_STATE,
+            m: 1,
+            k: 12,
+            n: 12,
+            param0: ActKind::Sigmoid as u32,
+            aux_off: NO_OFFSET,
+            ..OpDesc::default()
+        });
+        let bytes = b.build().expect("build probe aed");
+
+        let mut aed = AedPipeline::from_bytes(&bytes, ScalarRefBackend, 1).unwrap();
+        aed.set_reset_interval_frames(4);
+        aed.set_emission_mode(AedEmissionMode::IntervalEnd);
+        aed.set_class_cooldown_ms(2, 100).unwrap(); // 10 frames cooldown
+
+        let mut high = [0.0_f32; AED_NUM_BINS];
+        high[0] = 6.0; // sigmoid(6.0) ~= 0.9975 -> detected (>= 0.90)
+        let mut mid = [0.0_f32; AED_NUM_BINS];
+        mid[0] = 1.0; // sigmoid(1.0) ~= 0.7311 -> near-miss in [0.45, 0.90)
+
+        // Interval 0 (frames 0..3): peak at frame 0 (~0.9975), drops to near-miss (~0.7311) on reset frame 3.
+        let s0 = aed.push_lfbe20_zero_alloc(&high, false).unwrap().unwrap();
+        assert_eq!(s0.detected_mask, 0);
+        assert_eq!(s0.near_miss_mask, 0);
+        let _ = aed.push_lfbe20_zero_alloc(&mid, false).unwrap().unwrap();
+        let _ = aed.push_lfbe20_zero_alloc(&mid, false).unwrap().unwrap();
+        let s3 = aed.push_lfbe20_zero_alloc(&mid, false).unwrap().unwrap();
+        assert!(s3.interval_reset);
+        let bit = 1u32 << 2;
+        assert_eq!(s3.detected_mask & bit, bit, "IntervalEnd must emit latched detection");
+        assert_eq!(
+            s3.near_miss_mask & bit,
+            0,
+            "detected_mask and near_miss_mask must never overlap on interval_reset"
+        );
+        assert!(
+            s3.probs[2] > 0.99,
+            "IntervalEnd probs[2] (raw_score) must reflect peak frame (~0.9975), got {}",
+            s3.probs[2]
+        );
+
+        // Interval 1 (frames 4..7): still inside 10-frame cooldown (7 - 3 = 4 < 10)!
+        // Peak at frame 4, near-miss on reset frame 7 -> BOTH detected_mask AND near_miss_mask MUST be 0!
+        let _ = aed.push_lfbe20_zero_alloc(&high, false).unwrap().unwrap();
+        let s5 = aed.push_lfbe20_zero_alloc(&mid, false).unwrap().unwrap();
+        assert_eq!(s5.near_miss_mask & bit, 0, "cooldown must suppress mid-interval near-miss");
+        let _ = aed.push_lfbe20_zero_alloc(&mid, false).unwrap().unwrap();
+        let s7 = aed.push_lfbe20_zero_alloc(&mid, false).unwrap().unwrap();
+        assert!(s7.interval_reset);
+        assert_eq!(s7.detected_mask & bit, 0, "cooldown must suppress re-emission");
+        assert_eq!(
+            s7.near_miss_mask & bit,
+            0,
+            "cooldown-suppressed detection must NEVER emit a spurious near-miss"
+        );
     }
 }
