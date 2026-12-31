@@ -4,6 +4,24 @@ Development release for streaming wake-word inference on Echo devices. The engin
 
 **No models are included.** For real inference, supply trusted, compatible `.ene` plans made from models you are authorized to use on devices you own. Keep plans and recordings outside this checkout. The runtime does not load raw ONNX, TFLite or legacy Kaldi wake graphs. This repository does not distribute firmware, vendor runtimes, weights, recordings or model acquisition tools.
 
+## From audio to a decision
+
+```mermaid
+flowchart TD
+    PCM["16 kHz mono speech"] --> F["Extract acoustic features"]
+    F --> N["Streaming inference"]
+    P["Validated ENE1 plan"] --> N
+    N --> S["Wake and optional Stop scores"]
+    S --> D["Apply thresholds and timing"]
+    R["Optional speaker playback"] -.-> V["Score the playback reference"]
+    V -.-> D
+    D --> H["Report accepted or suppressed events to the host"]
+    A["Optional ambient audio"] -.-> E["Separate acoustic event model"]
+    E -.-> H
+```
+
+A model score is not a command. With paired playback enabled, the listener can suppress a word heard in the speaker's own output. The host decides whether to start a conversation or interrupt a reply.
+
 ## Build and try it without a device
 
 Use current stable Rust on Linux or macOS. The workspace builds the `ene-cli` executable and `libene_cabi.a` static library. The tests and this example use synthetic data by default:
