@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="419" viewBox="0 0 400 419">
+<rect width="400" height="419" fill="#fff"/>
+<g font-family="Arial, sans-serif" fill="#142e46" text-anchor="middle">
+<rect x="10" y="8" width="380" height="67" rx="9" fill="#f1f4f8" stroke="#a7b8c7" stroke-width="1.3"/>
+<text x="200" y="34" font-size="18" font-weight="700" fill="#142e46">Dot 2 · Alexa ONNX graph</text>
+<text x="200" y="58" font-size="15" font-weight="400" fill="#142e46">HybridConv, HybridGemm, HybridLSTM</text>
+<path d="M102 76 v21 h-4 l4 6 4 -6 h-4" fill="#48667d" stroke="#48667d" stroke-width="1.6"/>
+<rect x="10" y="105" width="184" height="92" rx="9" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.3"/>
+<text x="102" y="130" font-size="16" font-weight="700" fill="#142e46">Rewrite for ONNX</text>
+<text x="102" y="155" font-size="15" font-weight="400" fill="#142e46">Reconstruct weights</text>
+<text x="102" y="176" font-size="15" font-weight="400" fill="#142e46">as floating point</text>
+<path d="M102 198 v17 h-4 l4 6 4 -6 h-4" fill="#48667d" stroke="#48667d" stroke-width="1.6"/>
+<rect x="10" y="223" width="184" height="92" rx="9" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.3"/>
+<text x="102" y="248" font-size="16" font-weight="700" fill="#142e46">ONNX Runtime</text>
+<text x="102" y="273" font-size="15" font-weight="400" fill="#142e46">Evaluate standard</text>
+<text x="102" y="294" font-size="15" font-weight="400" fill="#142e46">float operations</text>
+<path d="M102 316 v17 h-4 l4 6 4 -6 h-4" fill="#48667d" stroke="#48667d" stroke-width="1.6"/>
+<text x="102" y="360" font-size="16" font-weight="700" fill="#28558c">Float reference</text>
+<text x="102" y="382" font-size="15" font-weight="400" fill="#142e46">Check shapes and</text>
+<text x="102" y="402" font-size="15" font-weight="400" fill="#142e46">state across frames</text>
+<path d="M298 76 v21 h-4 l4 6 4 -6 h-4" fill="#48667d" stroke="#48667d" stroke-width="1.6"/>
+<rect x="206" y="105" width="184" height="92" rx="9" fill="#dff5ee" stroke="#54ac96" stroke-width="1.3"/>
+<text x="298" y="130" font-size="16" font-weight="700" fill="#142e46">Prepare ENE1</text>
+<text x="298" y="155" font-size="15" font-weight="400" fill="#142e46">Pack integer weights</text>
+<text x="298" y="176" font-size="15" font-weight="400" fill="#142e46">and record state</text>
+<path d="M298 198 v17 h-4 l4 6 4 -6 h-4" fill="#48667d" stroke="#48667d" stroke-width="1.6"/>
+<rect x="206" y="223" width="184" height="92" rx="9" fill="#dff5ee" stroke="#54ac96" stroke-width="1.3"/>
+<text x="298" y="248" font-size="16" font-weight="700" fill="#142e46">Rust runner</text>
+<text x="298" y="273" font-size="15" font-weight="400" fill="#142e46">Quantize activations</text>
+<text x="298" y="294" font-size="15" font-weight="400" fill="#142e46">as audio arrives</text>
+<path d="M298 316 v17 h-4 l4 6 4 -6 h-4" fill="#48667d" stroke="#48667d" stroke-width="1.6"/>
+<text x="298" y="360" font-size="16" font-weight="700" fill="#116b59">Integer execution</text>
+<text x="298" y="382" font-size="15" font-weight="400" fill="#142e46">Check rounding and</text>
+<text x="298" y="402" font-size="15" font-weight="400" fill="#142e46">score decisions</text>
+</g>
+</svg>

@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="500" viewBox="0 0 400 500">
+<rect width="400" height="500" fill="#fff"/>
+<g font-family="Arial, sans-serif" fill="#142e46" text-anchor="middle">
+<text x="200" y="27" font-size="18" font-weight="700" fill="#142e46">Original INT8 matrix</text>
+<text x="200" y="50" font-size="15" font-weight="400" fill="#142e46">4 output rows × 32 input positions</text>
+<text x="118" y="81" font-size="15" font-weight="700" fill="#28558c">Inputs 0–15</text>
+<text x="282" y="81" font-size="15" font-weight="700" fill="#116b59">Inputs 16–31</text>
+<rect x="39" y="91" width="158" height="30" rx="4" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.3"/>
+<text x="118" y="112" font-size="15" font-weight="700" fill="#142e46">Row A</text>
+<rect x="203" y="91" width="158" height="30" rx="4" fill="#dff5ee" stroke="#54ac96" stroke-width="1.3"/>
+<text x="282" y="112" font-size="15" font-weight="700" fill="#142e46">Row A</text>
+<rect x="39" y="126" width="158" height="30" rx="4" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.3"/>
+<text x="118" y="147" font-size="15" font-weight="700" fill="#142e46">Row B</text>
+<rect x="203" y="126" width="158" height="30" rx="4" fill="#dff5ee" stroke="#54ac96" stroke-width="1.3"/>
+<text x="282" y="147" font-size="15" font-weight="700" fill="#142e46">Row B</text>
+<rect x="39" y="161" width="158" height="30" rx="4" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.3"/>
+<text x="118" y="182" font-size="15" font-weight="700" fill="#142e46">Row C</text>
+<rect x="203" y="161" width="158" height="30" rx="4" fill="#dff5ee" stroke="#54ac96" stroke-width="1.3"/>
+<text x="282" y="182" font-size="15" font-weight="700" fill="#142e46">Row C</text>
+<rect x="39" y="196" width="158" height="30" rx="4" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.3"/>
+<text x="118" y="217" font-size="15" font-weight="700" fill="#142e46">Row D</text>
+<rect x="203" y="196" width="158" height="30" rx="4" fill="#dff5ee" stroke="#54ac96" stroke-width="1.3"/>
+<text x="282" y="217" font-size="15" font-weight="700" fill="#142e46">Row D</text>
+<path d="M200 230 v19 h-4 l4 6 4 -6 h-4" fill="#48667d" stroke="#48667d" stroke-width="1.6"/>
+<text x="200" y="280" font-size="18" font-weight="700" fill="#142e46">Packed ENE1 order</text>
+<text x="200" y="302" font-size="15" font-weight="400" fill="#142e46">Each cell below holds 16 consecutive bytes</text>
+<text x="200" y="335" font-size="15" font-weight="700" fill="#28558c">Bytes 0–63  ·  Inputs 0–15</text>
+<rect x="18" y="345" width="88" height="30" rx="4" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.3"/>
+<text x="62" y="366" font-size="15" font-weight="700" fill="#142e46">Row A</text>
+<rect x="110" y="345" width="88" height="30" rx="4" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.3"/>
+<text x="154" y="366" font-size="15" font-weight="700" fill="#142e46">Row B</text>
+<rect x="202" y="345" width="88" height="30" rx="4" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.3"/>
+<text x="246" y="366" font-size="15" font-weight="700" fill="#142e46">Row C</text>
+<rect x="294" y="345" width="88" height="30" rx="4" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.3"/>
+<text x="338" y="366" font-size="15" font-weight="700" fill="#142e46">Row D</text>
+<text x="200" y="415" font-size="15" font-weight="700" fill="#116b59">Bytes 64–127  ·  Inputs 16–31</text>
+<rect x="18" y="425" width="88" height="30" rx="4" fill="#dff5ee" stroke="#54ac96" stroke-width="1.3"/>
+<text x="62" y="446" font-size="15" font-weight="700" fill="#142e46">Row A</text>
+<rect x="110" y="425" width="88" height="30" rx="4" fill="#dff5ee" stroke="#54ac96" stroke-width="1.3"/>
+<text x="154" y="446" font-size="15" font-weight="700" fill="#142e46">Row B</text>
+<rect x="202" y="425" width="88" height="30" rx="4" fill="#dff5ee" stroke="#54ac96" stroke-width="1.3"/>
+<text x="246" y="446" font-size="15" font-weight="700" fill="#142e46">Row C</text>
+<rect x="294" y="425" width="88" height="30" rx="4" fill="#dff5ee" stroke="#54ac96" stroke-width="1.3"/>
+<text x="338" y="446" font-size="15" font-weight="700" fill="#142e46">Row D</text>
+<text x="200" y="483" font-size="16" font-weight="700" fill="#142e46">Same 128 weights, two 64-byte blocks</text>
+</g>
+</svg>
