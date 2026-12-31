@@ -4,6 +4,18 @@ Development release for streaming wake-word inference on Echo devices. The engin
 
 **No models are included.** For real inference, supply trusted, compatible `.ene` plans made from models you are authorized to use on devices you own. Keep plans and recordings outside this checkout. The runtime does not load raw ONNX, TFLite or legacy Kaldi wake graphs. This repository does not distribute firmware, vendor runtimes, weights, recordings or model acquisition tools.
 
+## Why ENE1?
+
+I wanted to reuse the **trained models** on Echos I own without having to run Amazon's **inference software**. ENE is the independent Rust implementation. ENE1 is the versioned execution plan it reads, not a new model architecture or a training format.
+
+**Why not run Amazon's binaries?** On the original firmware, the matching vendor library is a useful reference for how a model behaves. On a replacement Linux system, that approach also means matching the library's CPU architecture, system dependencies and calling conventions. It leaves the host dependent on a closed implementation that may differ between generations. With ENE, the same source runs on a development machine and on the speaker, and the host can inspect scores, reset stream state and see why a detection was suppressed.
+
+**Why not ONNX or TFLite?** They're good choices when a model is already available in a supported form. ONNX describes a computation graph; ONNX Runtime executes it. Neither automatically tells a host how to interpret an unfamiliar Echo model. For example, which state carries over to the next audio frame? Which output means “Stop,” and how many scores must cross which threshold before it counts? You can implement those rules alongside a general-purpose runtime. ENE1 lets us package them with the model they belong to.
+
+**What goes in the plan?** The [format](crates/ene-format/src/lib.rs) records operations, tensor layouts, persistent state and packed weights. A [spotter profile](crates/ene-runtime/src/profile.rs) can map outputs to words, thresholds and timing rules. The runtime checks compatibility at load time and uses scalar or ARM NEON kernels to execute the plan. The host still owns microphone routing, playback context and what to do with an accepted event.
+
+The tradeoff is narrower compatibility. Each model family needs a supported conversion path and validation against real inputs. Renaming a file doesn't convert it, and this release doesn't ship a general-purpose converter. An ENE1 plan contains model data; conversion doesn't grant redistribution rights.
+
 ## From audio to a decision
 
 ![Speech and an ENE1 plan produce scores. Timing, thresholds and playback checks determine which events reach the host. Optional acoustic events use a separate detector.](docs/architecture.png)
